@@ -7,6 +7,7 @@ so their naming scheme is fixed.
 """
 import argparse
 import copy
+import dataclasses
 import hashlib
 import json
 from pathlib import Path
@@ -18,7 +19,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from . import audio_telemetry, benchmark, extensions, load_governor, records, release_floor, runtime, screen, startup_label, stock_content, stock_limits, stock_tables, track_stage, voice_heap
+from . import audio_telemetry, benchmark, extensions, loadable, load_governor, records, release_floor, runtime, screen, startup_label, stock_content, stock_limits, stock_tables, track_stage, voice_heap
 from .adapters import (kit_controls, model_edit, pad_mix, player_instrument, played_pad, aux_preset_files, catalog_entry,
                        check_aux_presets, check_track_controls, generate_control, generate_display, generate_fx_object,
                        generate_player_object, generate_registration, generate_registration_stock, generate_sample_voice,
@@ -576,7 +577,9 @@ def plan(machines, profile=None):
     """
     units = []
     for m in machines:
-        if m.kind in ('synth', 'drum'):
+        if loadable.loaded(m):  # its audio part, then its GUI part (display); the base holds nothing of it
+            steps = ('voice', *('source:' + s for s in m.sources), 'display')
+        elif m.kind in ('synth', 'drum'):
             steps = ('voice', *('source:' + s for s in m.sources), 'display', 'screen', 'registration',
                      *(('control',) if track_control(m) else ()))
         elif m.kind == 'player':
@@ -585,13 +588,16 @@ def plan(machines, profile=None):
             steps = ('registration', 'fx_object', *(('display', 'screen') if m.display != 'stock' else ()))
         else:
             steps = ('registration', 'sample_voice', *(('display', 'screen') if m.display != 'stock' else ()))
-        steps += ('record',)
+        if not loadable.loaded(m):  # a loadable machine has no record in the base
+            steps += ('record',)
         units += [(f'{m.id}/{Path(step.removeprefix("source:")).stem}.o', m, step) for step in steps]
         # A machine's own routines (native/<name>.s), assembled into it alone.
         units += [(f'{m.id}/native_{unit.name}.o', m, 'native:' + unit.name) for unit in m.native]
     services = active_services(profile or config(), service_users(machines))
     units += sdk_plan(services, [h for h in UNIT_HEADERS.values() if includes_header(machines, h)],
                       linked_extensions(machines), master_shared(machines))
+    if any(loadable.loaded(m) for m in machines):
+        units.append(('sdk/loadable.o', None, 'loadable'))  # after every body it places
     names = [name for name, _m, _step in units]
     require(len(names) == len(set(names)), 'Duplicate object name')
     return units
@@ -739,9 +745,11 @@ def service_users(machines):
     'extension' when it links extension code (native builds link all of the collection's;
     settings extensions link none), the capabilities they declare ('master_filter',
     'drumline_page', 'sampleStudio': a sample_studio extension, which needs a sample-family
-    machine or a drumline_page extension for the samples service) and the registry
-    capabilities its extensions declare."""
-    users = [m.kind for m in machines] + (['extension'] if linked_extensions(machines) else [])
+    machine or a drumline_page extension for the samples service), the registry
+    capabilities its extensions declare, and 'loadable' when it builds a machine file (the
+    runtime's hooks on the audio role, loadable.cpp.in)."""
+    users = ([m.kind for m in machines] + (['extension'] if linked_extensions(machines) else []) +
+             (['loadable'] if any(loadable.loaded(m) for m in machines) else []))
     studio = any(e.sample_studio for e in extensions_of(machines))
     require(not studio or 'sample' in users or 'drum' in users or
             any(e.drumline_page is not None for e in extensions_of(machines)),
@@ -956,7 +964,8 @@ def records_object(directory, tools, machines):
     directory = Path(directory)
     source = (directory / records.OBJECT).with_suffix('.s')
     source.parent.mkdir(exist_ok=True)
-    source.write_text(records.assembly(machines), encoding='utf-8', newline='\n')
+    # A loadable machine has no record: the runtime registers it from its file (loadable.cpp.in).
+    source.write_text(records.assembly([m for m in machines if not loadable.loaded(m)]), encoding='utf-8', newline='\n')
     execute([tools['as'], '-mcpu=bf707', '-o', directory / records.OBJECT, source])
     obj = directory / records.OBJECT
     obj.write_bytes(normalize_object(read(obj)))
@@ -982,12 +991,17 @@ def link(directory, tools, profile, definitions, machines, selected, name='modul
         if service not in used:
             aliases.update(fallbacks)
     definitions = {**definitions, **absent_numbers(absent)}
+    # A loadable machine is numbered by the device's index, never by the base.
+    definitions = {k: v for k, v in definitions.items()
+                   if not any(loadable.loaded(m) and k in (m.prefix + '_engine_id', m.prefix + '_page_id') for m in machines)}
     # GNU ld synthesizes FILE symbols from object arguments; relative names keep
     # independent rebuilds byte-identical.
     command = [tools['ld'], '-T', ROOT / LINKER, f'-Map={name}.map', '-o', f'{name}.elf',
                *(f'--defsym={key}={value:#x}' for key, value in definitions.items()),
                *(f'--defsym={key}={value}' for key, value in aliases.items()),
-               *(object_name for object_name, _m, _step in plan(chosen, profile)), records.OBJECT,
+               *(loadable.AREA_SYMBOLS if any(loadable.loaded(m) for _n, m, _s in plan(chosen, profile)) else ()),
+               *(object_name for object_name, m, step in plan(chosen, profile) if not loadable.in_file(m, step)),
+               records.OBJECT,
                *(runtime.object_name(member) for member in runtime_members)]
     try:
         subprocess.check_output([str(arg) for arg in command], cwd=directory, stderr=subprocess.STDOUT, text=True, timeout=120)
@@ -1010,7 +1024,7 @@ def linked_machines(directory, tools, profile, machines, definitions, runtime_me
     overflow = link(directory, tools, profile, definitions, machines, machines, runtime_members=runtime_members)
     if overflow is None:
         return machines
-    core = [m for m in machines if m.id in OFFICIAL]
+    core = [m for m in machines if m.id in OFFICIAL or loadable.loaded(m)]  # a loadable machine is linked apart, never dropped
     require(core and (len(core) < len(machines) or extensions_of(machines)),
             'Machines exceed the shared module memory, ' + overflow)
     for m in machines:
@@ -1041,7 +1055,10 @@ def adapter_source(folder, m, step, sweep, services):
     def display_unit():
         generate_display(folder, machine=m)
         return folder / 'display_binding.cpp'
-    return {'voice': lambda: generate_voice(folder, m, sweep, idle='idle' in services), 'display': display_unit,
+    # A loadable synth's file imports only the export table (tooling/loadable.py): no sweep, no idle cut.
+    loaded = loadable.loaded(m)
+    return {'voice': lambda: generate_voice(folder, m, sweep and not loaded, idle='idle' in services and not loaded),
+            'display': display_unit,
             'screen': lambda: generate_screen(folder, m),
             'fx_object': lambda: generate_fx_object(folder, m, benchmark=True, idle='idle' in services),
             'registration': lambda: generate_registration(folder, m),
@@ -1052,7 +1069,7 @@ def adapter_source(folder, m, step, sweep, services):
 
 
 def compile_collection(directory, toolchain, compiler, profile, machines, definitions, version, profiling=True,
-                       sweep=False):
+                       sweep=False, loadable_root=loadable.DEFAULT_ROOT, loadable_area=0):
     """Compile every machine and link those that fit (linked_machines), labelled with the
     release version; return the module bytes, report and patched profile."""
     require(type(profiling) is bool and type(sweep) is bool, 'Profiling and sweep must be booleans')
@@ -1104,6 +1121,15 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
         folder = obj.parent
         folder.mkdir(parents=True, exist_ok=True)
         if m is None:
+            if step == 'loadable':
+                units = plan(machines, profile)
+                for x in machines:
+                    if loadable.loaded(x):
+                        loadable.check_imports(x, [read(directory / name) for name, owner, step_ in units
+                                                   if owner is x and loadable.is_body(owner, step_)])
+                        loadable.check_imports(x, [read(directory / name) for name, owner, step_ in units
+                                                   if owner is x and loadable.is_gui_part(owner, step_)], 'GUI')
+                return cxx(str(loadable.generate(folder, machines, loadable_root, loadable_area)), obj)
             source = sdk_unit if input_features else plain_sdk_unit
             return build_sdk_unit(gcc, tools, source(folder, step), obj)
         if step.startswith('source:'):
@@ -1148,10 +1174,38 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
     linked = linked_machines(directory, tools, profile, machines, definitions, runtime_members)
     module, sizes, patch_profile, hooks, stack, usage = check_module(directory, tools, profile, linked, profiling,
                                                                    runtime_members)
+    bodies = {}
+    if any(loadable.loaded(m) for m in linked):
+        _sections, symbols = elf32(read(directory / 'module.elf'))
+        rooms = loadable.rooms(directory, plan(machines, profile), object_memory)
+        gui_rooms = loadable.rooms(directory, plan(machines, profile), object_memory, loadable.is_gui_part)
+        # Every part is linked at the area's start (and DELTA above it, for its fix-ups);
+        # the device places them back to back in the index's order.
+        # The loadable area: the rest of the module region, from the module's end.
+        address = -(-symbols['sdk_loadable_area_start']['value'] // loadable.LINE) * loadable.LINE
+        area = symbols['sdk_loadable_area_end']['value'] - address
+        exports = [symbols[name]['value'] for name in loadable.EXPORT_NAMES]
+        index = []
+        for m in sorted((m for m in linked if loadable.loaded(m)), key=loadable.loaded):
+            objects = [name for name, owner, step in plan([m], profile) if loadable.is_body(owner, step)]
+            gui_objects = [name for name, owner, step in plan([m], profile) if loadable.is_gui_part(owner, step)]
+            data, image, summary = loadable.link_body(directory, tools, execute, m, objects, address, rooms[m.id], exports,
+                                                      gui_objects, gui_rooms.get(m.id, 0))
+            # The index numbers it by the layout (the manager's rule; docs/loadable-standard.md section 5).
+            summary.update(engine=m.identity['engine'], page=m.identity['page'])
+            index.append((m.id, summary['engine'], summary['page'], True))
+            # Its audio entry's stack, within the body (calls into the base's runtime are leaves).
+            elf = directory / f'{m.id}.loadable.{address:x}.elf'
+            summary['audio_stack_bytes'] = audio_stack_bounds(
+                execute([tools['objdump'], '-h', '-dr', elf]), image, address,
+                elf32(read(elf))[1], [m], native_entries([m], elf32(read(elf))[1]))[m.id]
+            bodies[m.id] = data, summary
+        (directory / loadable.INDEX).write_bytes(loadable.write_index(index))
     require(provenance(machines) == before, 'Sources changed during compilation')
     report = dict(schema=1, target=TARGET, status='experimental-unqualified', sources=before,
                   host=host_platform(), tools=host_pins('tools')[0], compiler=host_pins('compiler')[0],
-                  cxx_flags=[*CXX_FLAGS, *defines], profiling=profiling, benchmark_cases=benchmark.cases(linked, sweep),
+                  cxx_flags=[*CXX_FLAGS, *defines], profiling=profiling,
+                  benchmark_cases=benchmark.cases([m for m in linked if not loadable.loaded(m)], sweep),
                   **({'benchmark_sweep': True} if sweep else {}),
                   sizes=sizes, memory=usage, module_bytes=module_bytes(profile), audio_stack_bytes=stack,
                   reserved_bytes=profile['reserved_bytes'],
@@ -1170,6 +1224,11 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
     heap = {m.id: voice_heap.arena_bytes(m) for m in machines if voice_heap.on_heap(m)}
     if heap:
         report['heap_voices'] = heap
+    if bodies:
+        report['loadable'] = dict(folder=loadable.folder_of(loadable_root), area=dict(address=address, bytes=area),
+                                  **({'area_limit': loadable_area} if loadable_area else {}),
+                                  abi=[loadable.ABI_MAJOR, loadable.ABI_MINOR], exports=dict(zip(loadable.EXPORT_NAMES, exports)),
+                                  order=list(bodies), machines={id: summary for id, (_data, summary) in bodies.items()})
     save_json(directory / 'compile-report.json', report)
     return bytes(module), report, patch_profile
 
@@ -1541,7 +1600,8 @@ def check_module(directory, tools, profile, machines, profiling=True, runtime_me
                                    label['size'], symbols['kit_startup_label_text']['value']),
             'Unexpected startup label thunk')
     (directory / 'disassembly.txt').write_text(disassembly, encoding='utf-8')
-    stack = audio_stack_bounds(disassembly, module, low, symbols, machines, native_entries(machines, symbols))
+    stack = audio_stack_bounds(disassembly, module, low, symbols, [m for m in machines if not loadable.loaded(m)],
+                               native_entries(machines, symbols))
     sizes = dict(initialized_bytes=len(module), bss_bytes=allocated['.bss']['size'],
                  allocated_span_bytes=intervals[-1][1] - low)
     limit = module_bytes(profile)
@@ -1880,6 +1940,11 @@ def prepare_assets(catalog, profile, machines):
             require(SAMPLE_STUDIO_ASSET not in outputs, 'Display asset collision: ' + SAMPLE_STUDIO_ASSET)
             outputs[SAMPLE_STUDIO_ASSET] = read(e.root / extensions.SAMPLE_STUDIO_ARTWORK)
             owners[SAMPLE_STUDIO_ASSET] = 'Extension ' + e.id
+    if any(loadable.loaded(m) for m in machines):  # the runtime's generic page (loadable.cpp.in)
+        name = 'content/display/' + loadable.GENERIC_ASSET
+        require(name not in outputs, 'Display asset collision: ' + name)
+        outputs[name] = loadable.generic_page()
+        owners[name] = 'Open-XY runtime'
     # Stock's own content is never replaced (tooling.stock_content). The menu file is the
     # one stock file a build writes: stock's, extended.
     for path, owner in owners.items():
@@ -1921,6 +1986,34 @@ def numbers_after(layout, machines):
     return numbers
 
 
+def with_loadable(machines, ids):
+    """The collection with the machines named run-time loadable (tooling/loadable.py)."""
+    ids = list(ids)
+    require(set(ids) <= {m.id for m in machines}, 'A loadable machine must be in the collection')
+    require(len(set(ids)) == len(ids), 'A loadable machine is named twice')
+    # Its place in the list (from 1): the order the device places the bodies in.
+    machines = Collection([dataclasses.replace(m, loadable=ids.index(m.id) + 1) if m.id in ids else m for m in machines],
+                          extensions_of(machines))
+    loadable.check_machines(machines)
+    return machines
+
+
+def loadable_files(directory, machines, report, prepared):
+    """Each loadable machine's file (its content from `prepared` carried in CONT) and the
+    index, at their device paths below the device root, as sdk.py device push mirrors them."""
+    chosen = report.get('loadable', {})
+    files = {}
+    for m in machines:
+        if m.id in chosen.get('machines', {}):
+            content = {name.removeprefix('content/'): data for name, data in prepared.items()
+                       if name == f'content/display/{m.id}.svg' or name.startswith(f'content/presets/{m.id}/')}
+            data = loadable.with_content(read(Path(directory) / f'{m.id}{loadable.EXTENSION}'), content)
+            files[f"{chosen['folder']}/{m.id}{loadable.EXTENSION}".split('/', 2)[2]] = data
+    if files:
+        files[f"{chosen['folder']}/{loadable.INDEX}".split('/', 2)[2]] = read(Path(directory) / loadable.INDEX)
+    return files
+
+
 def verification(stock, catalog, package, toolchain, compiler, *, require_record=True):
     manifest = document(package / 'manifest.json')
     require(manifest.get('schema') == 1 and manifest.get('target') == TARGET, 'Unexpected manifest')
@@ -1929,14 +2022,19 @@ def verification(stock, catalog, package, toolchain, compiler, *, require_record
     sweep = manifest.get('benchmark_sweep', False)
     require(sweep is True or 'benchmark_sweep' not in manifest, 'Manifest benchmark_sweep must be true when present')
     profile, machines, definitions = configuration(package_collection(package), package_layout(package))
+    chosen = manifest.get('loadable', {})
+    machines = with_loadable(machines, chosen.get('machines', ()))
+    folder = chosen.get('root', loadable.DEFAULT_ROOT)
     with tempfile.TemporaryDirectory(prefix='opxy-verify-') as temporary:
         temporary = Path(temporary)
         module, report, patch_profile = compile_collection(temporary, toolchain, compiler, profile, machines,
-                                                           definitions, package_version(package), profiling, sweep)
+                                                           definitions, package_version(package), profiling, sweep,
+                                                           folder, chosen.get('area_limit', 0))
         require(report['profiling'] is profiling, 'Compile profiling differs from manifest')
         expected_assets = prepare_assets(catalog, profile, linked_in(machines, report))
         expected_assets['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
                                                set(report['services']), profiling)
+        expected_assets.update(loadable_files(temporary, machines, report, expected_assets))
         expected = {'candidate/' + name: data for name, data in expected_assets.items()}
         if report.get('runtime'):
             expected['runtime.LICENSE'] = read(ROOT / 'sdk/platform/blackfin/runtime.LICENSE')
@@ -1965,7 +2063,7 @@ def verification(stock, catalog, package, toolchain, compiler, *, require_record
 
 
 def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layout=None, profiling=True, sweep=False,
-          overwrite=False):
+          overwrite=False, loadable_ids=(), loadable_root=loadable.DEFAULT_ROOT, loadable_area=0):
     """A firmware package. Its machines take their numbers from `layout` (by machine ID);
     the package's layout.json is that layout after this build, for the next one. Only a
     package for hardware profiling sweeps synth controls: `sdk.py build` turns it on with
@@ -1974,6 +2072,7 @@ def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layou
     require(type(profiling) is bool, 'Profiling must be a boolean')
     entries = [] if entries is None else entries
     profile, machines, definitions = configuration(entries, layout)
+    machines = with_loadable(machines, loadable_ids)
     require(not any(m.contains(out) for m in machines), 'Keep build output outside every machine folder')
     stock = read(stock_os)
     require(sha(stock) == profile['stock_sha256'], 'Stock OS hash mismatch')
@@ -1984,10 +2083,12 @@ def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layou
     analysis.mkdir()
     version = startup_label.release_version()
     module, report, patch_profile = compile_collection(analysis, toolchain, compiler, profile, machines,
-                                                       definitions, version, profiling, sweep)
+                                                       definitions, version, profiling, sweep, loadable_root,
+                                                       loadable_area)
     prepared = prepare_assets(catalog, profile, linked_in(machines, report))
     prepared['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
                                   set(report['services']), profiling)
+    prepared.update(loadable_files(analysis, machines, report, prepared))
     for name, data in prepared.items():
         path = child(output / 'candidate', name)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1999,6 +2100,9 @@ def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layou
     save_json(output / 'manifest.json', dict(schema=1, target=TARGET, version=version, collection=entries, profiling=profiling,
                                              **({'benchmark_sweep': True} if sweep else {}),
                                              **({'layout': layout} if layout else {}),
+                                             **({'loadable': dict(machines=list(loadable_ids), root=loadable_root,
+                                                                  **({'area_limit': loadable_area} if loadable_area else {}))}
+                                                if loadable_ids else {}),
                                              files={name: sha(read(output / name)) for name in tracked}))
     save_json(output / 'layout.json', layout_document(numbers_after(layout, machines)))
     result = verification(stock, catalog, output, toolchain, compiler, require_record=False)
@@ -2050,6 +2154,13 @@ def main(argv=None, command=None):
         add_collection_arguments(parser)
         parser.add_argument('--layout', type=Path,
                             help="the machine numbers your OP-XY's projects use: the layout.json of your last build")
+        if command == 'build':
+            parser.add_argument('--loadable', action='append', default=[], metavar='ID',
+                                help='experimental: link this synth apart, loaded on the device at run time (docs/loadable.md)')
+            parser.add_argument('--loadable-root', default=loadable.DEFAULT_ROOT,
+                                help=f'the device folder holding open-xy/machines/ (default {loadable.DEFAULT_ROOT})')
+            parser.add_argument('--loadable-area', type=int, default=0, metavar='BYTES',
+                                help='development: cap the audio role\'s loadable area, to test releasing and "does not fit"')
     args = parser.parse_args(argv)
     # A failed command removes only the --out folder it created itself.
     created = command != 'verify' and not args.out.exists()
@@ -2092,7 +2203,8 @@ def main(argv=None, command=None):
             print(json.dumps(verification(stock, catalog, args.package.resolve(), *tools), indent=2))
         else:
             output, result = build(args.out, *tools, args.stock_os, args.stock_content, entries, layout,
-                                   args.profiling == 'on', sweep, args.overwrite)
+                                   args.profiling == 'on', sweep, args.overwrite, args.loadable, args.loadable_root,
+                                   args.loadable_area)
             print(json.dumps(result, indent=2))
             print('Local experimental package: ' + str(output))
             candidate = output / 'candidate'

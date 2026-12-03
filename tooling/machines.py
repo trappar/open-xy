@@ -173,6 +173,7 @@ class Machine:
     grayscale: str | None = None
     native: tuple = ()  # its NativeUnits (native/<name>.s), in name order
     sdk: tuple = (1, 0)  # the SDK version machine.json declares, (major, minor)
+    loadable: int = False  # linked apart and loaded at run time: its place in --loadable, from 1 (tooling/loadable.py)
 
     @property
     def sample_page(self):
