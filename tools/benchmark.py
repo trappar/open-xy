@@ -98,15 +98,18 @@ def readout(decoded):
     each machine's heaviest mean and worst block, a synth's track stage added once to them
     (tooling.cpu_measurement.track_cost), never compared with its voice runs."""
     from tooling.cpu_measurement import recommendation
-    from tooling.benchmark import case_label, combined_label, combined_positions
+    from tooling.benchmark import case_label, combined_label, combined_positions, mix_stages
     lines = ['| Machine | Scope | Setting | Mean block budget | Worst observed block |', '| --- | --- | --- | ---: | ---: |']
     heaviest, peaks, swept, stages = {}, {}, {}, {}
     for item in decoded:
         metrics = item['metrics']
         suffix = ' (insufficient activity)' if item['insufficient_voice_activity'] else ''
         case = item['machine']
-        scope = ('track stage callback' if case.get('stage') else
-                 'whole voice' if case.get('kind', 'synth') == 'synth' else case['kind'] + ' callback')
+        kind = case.get('kind', 'synth')
+        scope = ('track stage callback' if case.get('stage') else 'whole voice' if kind == 'synth' else
+                 'renders together' if kind == 'mix' else kind + ' callback')
+        if case.get('loaded'):
+            scope += ', loaded'
         metric = metrics[case.get('metric', 5)]
         value = metric['average_budget_percent']
         setting = case.get('setting')
@@ -117,6 +120,12 @@ def readout(decoded):
         peak = metric['maximum_budget_percent']
         peak_text = '>=100% (clipped; exact peak unavailable)' if metric['maximum_clipped'] else f'{peak:.3f}%'
         lines.append(f"| {case['name']}{suffix} | {scope} | {label} | {value:.3f}% | {peak_text} |")
+        if kind == 'mix':  # each machine's share of the same blocks
+            for index, stage in mix_stages(case).items():
+                if index != case['metric']:
+                    share = metrics[index]
+                    lines.append(f"| {stage} | its renders | {label} | {share['average_budget_percent']:.3f}% | "
+                                 f"{share['maximum_budget_percent']:.3f}% |")
         # A silent run says nothing about cost; a saturated one is the heaviest of all.
         # As profile report: a swept setting counts if it timed anything; others must sound.
         sounded = metric['encoded_average'] > 0 and (setting or not item['insufficient_voice_activity'])
@@ -330,6 +339,10 @@ def main(argv=None):
         results = {'package': package_identity, 'engines': decoded, 'normalization': '100 * encoded average or maximum / 65535; stock 580352-cycle block budget', 'workload': 'Versioned workloads in docs/profiling.md; synth: stock note 60/midpoint, then in a sweep build each control through its positions; effect/sample: isolated default-setting callback fixtures; a synth track stage: its stage callback alone, on a state of its own', 'limitations': ['Synthetic test, not live project utilization or maximum polyphony.', 'Results assigned by build order and exact packet count; device firmware hash is not attested.', 'Machine settings affect cost; a sweep moves one control at a time, then combines each control at its heaviest position; other combinations and presets are not run.', 'Graphics are excluded. Effect/sample callback tests exclude stock mixing, preparation and allocation.', 'Whole voice includes oscillator; do not add the two.', 'A maximum of 65535 is clipped; insufficient voice activity is flagged.']}
         (a.out / 'results.json').write_text(json.dumps(results, indent=2), encoding='utf-8')
         lines = readout(decoded)
+        from tooling.benchmark import placement_lines
+        placed = placement_lines(report)
+        if placed:
+            lines += ['', 'Placement:', *('- ' + line for line in placed)]
         lines += ['', 'Workload: ' + results['workload'] + '.', '', 'Normalization: ' + results['normalization'] + '.',
                   '', *('- ' + item for item in results['limitations']), '',
                   'Firmware SHA-256: `' + package_identity['firmware_sha256'] + '`']

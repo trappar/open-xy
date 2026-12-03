@@ -1069,11 +1069,16 @@ def adapter_source(folder, m, step, sweep, services):
 
 
 def compile_collection(directory, toolchain, compiler, profile, machines, definitions, version, profiling=True,
-                       sweep=False, loadable_root=loadable.DEFAULT_ROOT, loadable_area=0):
+                       sweep=False, loadable_root=loadable.DEFAULT_ROOT, loadable_area=0, loadable_preload=False,
+                       loadable_period=0):
     """Compile every machine and link those that fit (linked_machines), labelled with the
-    release version; return the module bytes, report and patched profile."""
+    release version; return the module bytes, report and patched profile. With
+    `loadable_preload` the loaded synths are placed in the index's order and kept, and a
+    profiling build measures them (docs/profiling.md)."""
     require(type(profiling) is bool and type(sweep) is bool, 'Profiling and sweep must be booleans')
     require(profiling or not sweep, 'A control sweep needs a profiling build')
+    require(type(loadable_preload) is bool, 'Preload must be a boolean')
+    require(not loadable_preload or any(loadable.loaded(m) for m in machines), 'Preloading needs a loadable machine')
     directory = Path(directory)
     for m in machines:
         if m.display != 'stock':
@@ -1129,7 +1134,8 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
                                                    if owner is x and loadable.is_body(owner, step_)])
                         loadable.check_imports(x, [read(directory / name) for name, owner, step_ in units
                                                    if owner is x and loadable.is_gui_part(owner, step_)], 'GUI')
-                return cxx(str(loadable.generate(folder, machines, loadable_root, loadable_area)), obj)
+                return cxx(str(loadable.generate(folder, machines, loadable_root, loadable_area, loadable_preload,
+                                                 loadable_period)), obj)
             source = sdk_unit if input_features else plain_sdk_unit
             return build_sdk_unit(gcc, tools, source(folder, step), obj)
         if step.startswith('source:'):
@@ -1205,8 +1211,10 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
     report = dict(schema=1, target=TARGET, status='experimental-unqualified', sources=before,
                   host=host_platform(), tools=host_pins('tools')[0], compiler=host_pins('compiler')[0],
                   cxx_flags=[*CXX_FLAGS, *defines], profiling=profiling,
-                  benchmark_cases=benchmark.cases([m for m in linked if not loadable.loaded(m)], sweep),
+                  benchmark_cases=benchmark.cases(linked, sweep, loadable_preload),
                   **({'benchmark_sweep': True} if sweep else {}),
+                  **({'benchmark_placement': benchmark_placement(directory, linked, bodies, loadable_preload)}
+                     if profiling else {}),
                   sizes=sizes, memory=usage, module_bytes=module_bytes(profile), audio_stack_bytes=stack,
                   reserved_bytes=profile['reserved_bytes'],
                   module_sha256=sha(module), elf_sha256=sha(read(directory / 'module.elf')), hooks=hooks,
@@ -1227,10 +1235,34 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
     if bodies:
         report['loadable'] = dict(folder=loadable.folder_of(loadable_root), area=dict(address=address, bytes=area),
                                   **({'area_limit': loadable_area} if loadable_area else {}),
+                                  **({'preload': True} if loadable_preload else {}),
+                                  **({'period': loadable_period} if loadable_period else {}),
                                   abi=[loadable.ABI_MAJOR, loadable.ABI_MINOR], exports=dict(zip(loadable.EXPORT_NAMES, exports)),
                                   order=list(bodies), machines={id: summary for id, (_data, summary) in bodies.items()})
     save_json(directory / 'compile-report.json', report)
     return bytes(module), report, patch_profile
+
+
+def benchmark_placement(directory, linked, bodies, preload):
+    """How each benchmarked machine is placed (docs/profiling.md): built in, at its voice
+    entries' addresses in the module; or loaded, by its line in machines.txt and the room
+    its part takes. The device decides a loaded part's address: the GUI log's `load` line
+    gives it (`at=`), the role the benchmark runs on."""
+    _sections, symbols = elf32(read(Path(directory) / 'module.elf'))
+    placement = {}
+    for m in benchmark.benchmarked(linked, preload):
+        if loadable.loaded(m):
+            summary = bodies[m.id][1]
+            placement[m.id] = dict(placement='loaded', line=m.loadable, used_bytes=summary['used_bytes'],
+                                   image_bytes=summary['image_bytes'], align=summary['align'])
+            continue
+        found = dict(placement='built in')
+        for entry in ('factory', 'render'):
+            symbol = next((symbols[n] for n in (f'{m.prefix}_{entry}', f'_{m.prefix}_{entry}') if n in symbols), None)
+            if symbol:
+                found[entry] = dict(address=f"{symbol['value']:#010x}", bytes=symbol['size'])
+        placement[m.id] = found
+    return placement
 
 
 def sdk_unit_source(machines, defines, headers, services, version, chosen_sources=None, *, input_features=None):
@@ -2029,7 +2061,8 @@ def verification(stock, catalog, package, toolchain, compiler, *, require_record
         temporary = Path(temporary)
         module, report, patch_profile = compile_collection(temporary, toolchain, compiler, profile, machines,
                                                            definitions, package_version(package), profiling, sweep,
-                                                           folder, chosen.get('area_limit', 0))
+                                                           folder, chosen.get('area_limit', 0), chosen.get('preload', False),
+                                                           chosen.get('period', 0))
         require(report['profiling'] is profiling, 'Compile profiling differs from manifest')
         expected_assets = prepare_assets(catalog, profile, linked_in(machines, report))
         expected_assets['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
@@ -2063,7 +2096,8 @@ def verification(stock, catalog, package, toolchain, compiler, *, require_record
 
 
 def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layout=None, profiling=True, sweep=False,
-          overwrite=False, loadable_ids=(), loadable_root=loadable.DEFAULT_ROOT, loadable_area=0):
+          overwrite=False, loadable_ids=(), loadable_root=loadable.DEFAULT_ROOT, loadable_area=0, loadable_preload=False,
+          loadable_period=0):
     """A firmware package. Its machines take their numbers from `layout` (by machine ID);
     the package's layout.json is that layout after this build, for the next one. Only a
     package for hardware profiling sweeps synth controls: `sdk.py build` turns it on with
@@ -2084,7 +2118,7 @@ def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layou
     version = startup_label.release_version()
     module, report, patch_profile = compile_collection(analysis, toolchain, compiler, profile, machines,
                                                        definitions, version, profiling, sweep, loadable_root,
-                                                       loadable_area)
+                                                       loadable_area, loadable_preload, loadable_period)
     prepared = prepare_assets(catalog, profile, linked_in(machines, report))
     prepared['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
                                   set(report['services']), profiling)
@@ -2101,7 +2135,9 @@ def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layou
                                              **({'benchmark_sweep': True} if sweep else {}),
                                              **({'layout': layout} if layout else {}),
                                              **({'loadable': dict(machines=list(loadable_ids), root=loadable_root,
-                                                                  **({'area_limit': loadable_area} if loadable_area else {}))}
+                                                                  **({'area_limit': loadable_area} if loadable_area else {}),
+                                                                  **({'preload': True} if loadable_preload else {}),
+                                                                  **({'period': loadable_period} if loadable_period else {}))}
                                                 if loadable_ids else {}),
                                              files={name: sha(read(output / name)) for name in tracked}))
     save_json(output / 'layout.json', layout_document(numbers_after(layout, machines)))
@@ -2160,7 +2196,16 @@ def main(argv=None, command=None):
             parser.add_argument('--loadable-root', default=loadable.DEFAULT_ROOT,
                                 help=f'the device folder holding open-xy/machines/ (default {loadable.DEFAULT_ROOT})')
             parser.add_argument('--loadable-area', type=int, default=0, metavar='BYTES',
-                                help='development: cap the audio role\'s loadable area, to test releasing and "does not fit"')
+                                help='development: cap each role\'s loadable area, to test releasing and "does not fit"')
+            parser.add_argument('--loadable-preload', action='store_true',
+                                help='development: place every enabled machine file, in machines.txt order, and keep '
+                                     'it (the GUI role, where the benchmark runs, at its screen initializer; the audio '
+                                     'role at its first load job); a profiling build then measures loaded synths '
+                                     '(docs/profiling.md)')
+            parser.add_argument('--loadable-period', type=int, default=0, metavar='BYTES',
+                                help='development: start each machine\'s audio part at an address fixed modulo BYTES '
+                                     '(4096-65536, a power of two; 16384 spans the L1 caches), from its ID, so its '
+                                     'cache placement does not depend on the parts placed before it (docs/loadable.md)')
     args = parser.parse_args(argv)
     # A failed command removes only the --out folder it created itself.
     created = command != 'verify' and not args.out.exists()
@@ -2204,7 +2249,7 @@ def main(argv=None, command=None):
         else:
             output, result = build(args.out, *tools, args.stock_os, args.stock_content, entries, layout,
                                    args.profiling == 'on', sweep, args.overwrite, args.loadable, args.loadable_root,
-                                   args.loadable_area)
+                                   args.loadable_area, args.loadable_preload, args.loadable_period)
             print(json.dumps(result, indent=2))
             print('Local experimental package: ' + str(output))
             candidate = output / 'candidate'

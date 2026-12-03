@@ -24,7 +24,9 @@
 // the synth control, LFO and project companion tables, which the runtime owns. Nothing per
 // machine is built into the base on either role. A machine that did not load, on either
 // role, keeps its numbers and shows "<id>: <reason>" on its page; the GUI writes
-// <folder>/loader.log.
+// <folder>/loader.log. In a build with --loadable-preload (kPreload), the GUI role also
+// places every enabled file's audio part after its own sections, for the benchmark: stock's
+// diagnostic (command 0xc8) runs on the GUI role, which renders the voices it measures.
 #include <opxy/audio.hpp>
 #include "registration.hpp"
 #include "screen.hpp"
@@ -36,6 +38,7 @@
 #include "note_activity.hpp"
 #include "amp_envelope.hpp"
 #include "barrier.hpp"
+#include "benchmark.hpp"
 
 using opxy::u32;
 using opxy::u8;
@@ -157,16 +160,24 @@ u32 area_end() { return value(reinterpret_cast<const char*>(sdk_loadable_area_en
 // word, and stock sends it to the GUI's table (message 0xb4). Id 25, which stock neither
 // writes nor reads; tag 0xb. Bits: 31-28 tag, 27-23 slot, 22-18 reason (0 loaded or not
 // loaded yet), 17-15 factory calls, 14-12 renders, 11-10 starts, 9-5 the output peak's bit
-// length; each count saturates. A slot's word goes out when it changed; every 256 calls
-// with nothing new, the next slot's again, so the GUI sees each in turn.
+// length (of the renders proxy_render samples); each count saturates. A slot's word goes
+// out when it changed; every kTurnTicks (about 100 ms) with nothing new, the next slot's
+// again, so the GUI sees each in turn.
 // A reason change (a load job's result: a failure, or a failure cleared) goes out at once,
 // whatever was sent last, and holds the word for kHoldTicks (about 100 ms, several GUI
 // frames): until then other slots' count changes wait (their sent[] stays, so they go out
 // after), so none replaces it before the GUI's frame catches it. A second reason change in
 // the same job waits in `announce` for the next call after the hold.
 const u32 kTelemetry = 0x080376e4, kAudioId = 25, kAudioTag = 0xbu << 28, kHoldTicks = 300;
+const u32 kTurnTicks = 300;
 bool audio_role;
-u32 audio_inits, audio_sent, audio_calls, audio_turn, sent[kSlots];
+// --loadable-preload (a development build, for the benchmark): every enabled slot is placed,
+// in the index's order, and pinned, never released: on the audio role at its first load job,
+// before what the tracks name; on the GUI role, where the benchmark runs, at its screen
+// initializer after its own sections (gui_preload). Each arena's layout follows machines.txt
+// (first fit from an empty arena).
+const bool kPreload = @PRELOAD@;
+u32 audio_inits, audio_sent, audio_turn, turned_at, sent[kSlots];
 u32 announce, held_at, held;  // slots whose reason changed and not yet sent; the hold
 u32 most(u32 v, u32 limit) { return v < limit ? v : limit; }
 u32 bit_length(u32 v) {
@@ -186,7 +197,6 @@ void audio_publish(u32 k) {
     const u32 now = sdk_voice_ticks();
     u32 mask, word = 0;
     asm volatile("CLI %0;" : "=d"(mask) : : "memory");
-    ++audio_calls;
     if (held && now - held_at < kHoldTicks) {
     } else if (announce) {
         held = 1;
@@ -198,7 +208,8 @@ void audio_publish(u32 k) {
     } else {
         held = 0;
         bool go = audio_word(k) != sent[k];
-        if (!go && audio_calls % 256 == 0) {
+        if (!go && now - turned_at >= kTurnTicks) {
+            turned_at = now;
             k = audio_turn = (audio_turn + 1) % slot_count;
             go = true;
         }
@@ -253,6 +264,12 @@ int proxy_stereo(void* self, u32 a, u32 b) {
     targets[i].stereo = stereo != 0;
     return stereo;
 }
+// A render's bookkeeping for the logs and for releasing (the slot's last use, its output
+// peak, the audio role's word) runs on a slot's first kTracked renders, then on one in
+// kSampled: a built-in synth has none of it, and on every render (a scan of the block, a
+// clock read) it cost a loaded one some 350 cycles. The last use stays within some 90 ms of
+// a sounding voice's (one render a block), well inside what releasing compares.
+const u32 kTracked = 8, kSampled = 64;
 int proxy_render(void* self, opxy::i32* output, const opxy::i32* parameters) {
     const u32 i = index_of(self);
     void* o = live(i);
@@ -263,7 +280,8 @@ int proxy_render(void* self, opxy::i32* output, const opxy::i32* parameters) {
     const u32 k = targets[i].slot;
     const int result = function<Render>(methods(o)[2])(o, output, parameters);
     Slot& s = slots[k];
-    ++s.counts.render;
+    const u32 renders = ++s.counts.render;
+    if (renders > kTracked && renders % kSampled) return result;
     s.used = sdk_voice_ticks();
     u32 peak = s.counts.peak;
     for (u32 n = 0; n < opxy::block_frames; ++n) {
@@ -786,8 +804,8 @@ u32 place(const Slot& s, File* file, Placed& o) {
     {
         // Each role reads the header, the section table and the file up to the end of the
         // last section it uses (IDNT, DESC, REQS, NEED, SUMS; the GUI role GUIP, the audio
-        // role AUDP's header and entry table), which the packer writes before the rest of
-        // AUDP, META and CONT. Neither checks the whole file's CRC here: the audio role
+        // role, and the GUI role of a preloading build, AUDP's header and entry table), which
+        // the packer writes before the rest of AUDP, META and CONT. Neither checks the whole file's CRC here: the audio role
         // does at each load, which streams the file (load_part), before its code runs.
         const u32 rows = get32(f + 56), at = get32(f + 60);
         if (rows > 16 || at % 4 || at < 64 || at > size || rows * 16 > size - at) return 12;
@@ -798,7 +816,8 @@ u32 place(const Slot& s, File* file, Placed& o) {
             const u32 offset = get32(row + 4), length = get32(row + 8);
             u32 used = 0;
             for (u32 t = 0; t < kTagCount; ++t)
-                if (same(row, kTags[t]) && t != (audio_role ? kGuip : kAudp)) used = t == kAudp ? most(length, kPartHead) : length;
+                if (same(row, kTags[t]) && (audio_role ? t != kGuip : t != kAudp || kPreload))
+                    used = t == kAudp ? most(length, kPartHead) : length;
             if (used && offset <= size && length <= size - offset && offset + used > prefix) prefix = offset + used;
         }
         const u32 rest = prefix - (at + rows * 16);
@@ -910,6 +929,18 @@ u32 place(const Slot& s, File* file, Placed& o) {
         block_align[b][blocks[b]] = a;
         purposes[b][blocks[b]++] = purpose;
     }
+    // AUDP: its header and entries only; the part is placed when a track uses it (load_part),
+    // or, preloading, at the first job (audio role) or after the GUI's own sections (gui_preload).
+    if (audio_role || kPreload) {
+        o.plan.crc = crc;
+        o.plan.size = size;
+        o.plan.stock_os = stock_os;
+        if (const u32 reason = plan_part(section[kAudp], bytes[kAudp], static_cast<u32>(section[kAudp] - f),
+                                         block_bytes[0], block_align[0], blocks[0], o.plan))
+            return reason;
+        o.imports = o.plan.imports;
+        o.fixups = o.plan.fixups;
+    }
     if (!audio_role) {
         // The GUI role keeps the descriptor in its own area, then places the GUI part when
         // it can draw it; any reason not to only means the generic page.
@@ -938,15 +969,6 @@ u32 place(const Slot& s, File* file, Placed& o) {
         o.end = o.renderer + o.renderer_bytes;
         return 0;
     }
-    // AUDP: its header and entries only; the part is placed when a track uses it (load_part).
-    o.plan.crc = crc;
-    o.plan.size = size;
-    o.plan.stock_os = stock_os;
-    if (const u32 reason = plan_part(section[kAudp], bytes[kAudp], static_cast<u32>(section[kAudp] - f), block_bytes[0],
-                                     block_align[0], blocks[0], o.plan))
-        return reason;
-    o.imports = o.plan.imports;
-    o.fixups = o.plan.fixups;
     return 0;
 }
 
@@ -1087,14 +1109,26 @@ void add_rows(u32 k, const Placed& o, bool registered) {
 // arena today, for each slot's part and blocks together; https://github.com/trappar/xy-forever/issues/76 can add faster ones (L2, L1)
 // with the same calls, and split a slot's hot code from its state.
 const u32 kAreaLimit = @AREA_LIMIT@;  // bytes, 0 for the whole area
+// --loadable-period (a development build): each part starts at its ID's offset modulo
+// kPeriod (loadable.py placement_offset), so the cache sets its code takes don't depend on
+// the parts placed before it; 0 packs them, each at its own alignment.
+const u32 kPeriod = @PERIOD@;
+static_assert(kPeriod == 0 || (kPeriod >= 4096 && !(kPeriod & (kPeriod - 1))), "A power of two from 4 KiB");
+u32 spread(const char* id, u32 align) {
+    if (!kPeriod) return 0;
+    u32 h = 0x811c9dc5u;
+    for (u32 i = 0; i < 16 && id[i]; ++i) h = (h ^ static_cast<u8>(id[i])) * 0x01000193u;
+    return (h % (kPeriod / kLine) * kLine) & ~(align - 1);
+}
 const u32 kBlocks = kSlots;
 struct Block { u32 at, end, owner; };
 struct Arena { u32 base, end, count; Block blocks[kBlocks]; };
 Arena sdram;
-u32 reserve(Arena& a, u32 bytes, u32 align, u32 owner) {
+u32 reserve(Arena& a, u32 bytes, u32 align, u32 owner, u32 offset) {
     if (a.count == kBlocks) return 0;
     for (u32 i = 0, from = a.base;; from = a.blocks[i++].end) {
-        const u32 limit = i < a.count ? a.blocks[i].at : a.end, start = align_up(from, align);
+        const u32 limit = i < a.count ? a.blocks[i].at : a.end,
+                  start = kPeriod ? from + ((offset - from) & (kPeriod - 1)) : align_up(from, align);
         if (start >= from && start <= limit && bytes <= limit - start) {
             for (u32 j = a.count; j > i; --j) a.blocks[j] = a.blocks[j - 1];
             a.blocks[i] = Block{start, start + bytes, owner};
@@ -1109,6 +1143,11 @@ void release(Arena& a, u32 at) {
     while (i < a.count && a.blocks[i].at != at) ++i;
     if (i == a.count) return;
     for (--a.count; i < a.count; ++i) a.blocks[i] = a.blocks[i + 1];
+}
+// The arena's log line, up to its limit's note: `arena at= bytes=`, and `period=` with one.
+u32 arena_line() {
+    const u32 at = hex(put(0, "arena at=", sdram.base), " bytes=", sdram.end - sdram.base);
+    return kPeriod ? put(at, " period=", kPeriod) : at;
 }
 // The free bytes, and the largest gap.
 u32 free_bytes(const Arena& a, u32& largest) {
@@ -1198,7 +1237,7 @@ void load_all() {
     if (read_index()) {
         emit(put(hex(put(0, "index slots=", slot_count), " area=", cursor), " bytes=", area_end() - cursor));
         for (u32 k = 0; k < slot_count; ++k) register_slot(k);
-        emit(put(hex(put(0, "arena at=", sdram.base), " bytes=", sdram.end - sdram.base), kAreaLimit ? " (limited)" : ""));
+        emit(put(arena_line(), kAreaLimit ? " (limited)" : ""));
     }
     for (u32 k = slot_count; k < kSlots; ++k) slots[k].reason = 0;
 }
@@ -1287,6 +1326,7 @@ u32 changes_shown, lost_shown;
 volatile u32 job_queued;
 bool audio_ready;  // the audio role registered its slots and wrote its log
 u32 jobs;
+u32 pinned;  // preloaded slots (kPreload), never released
 
 // c t=<ticks> tr=<track> <before>><after> n=<number> x=<extra> sp=<sp> at=<site 1|2>, for
 // tracks 0-7 (the others never change A's table).
@@ -1328,12 +1368,12 @@ void unload(u32 k) {
 // The victims, least recently used first, that make room for `bytes`: resident slots no
 // track names. Tried on a copy of the arena first, so nothing is released for a machine
 // that would not fit anyway; returns the count of victims needed (in `order`), or -1.
-int victims(u32 named, u32 bytes, u32 align, u32 (&order)[kSlots]) {
+int victims(u32 named, u32 bytes, u32 align, u32 offset, u32 (&order)[kSlots]) {
     Arena trial = sdram;
     const u32 now = sdk_voice_ticks();
     u32 taken = 0;
     for (int n = 0;; ++n) {
-        if (reserve(trial, bytes, align, kSlots)) return n;
+        if (reserve(trial, bytes, align, kSlots, offset)) return n;
         u32 v = slot_count;
         for (u32 k = 0; k < slot_count; ++k)
             if (resident(k) && !(named >> k & 1) && !(taken >> k & 1) && (v == slot_count || now - slots[k].used > now - slots[v].used))
@@ -1350,9 +1390,10 @@ void load(u32 k, u32 named) {
     Slot& s = slots[k];
     const u32 t = sdk_voice_ticks();
     u32 order[kSlots], start = 0, reason = 17;
-    const int n = victims(named, s.plan.bytes, s.plan.align, order);
+    const u32 offset = spread(s.id, s.plan.align);
+    const int n = victims(named, s.plan.bytes, s.plan.align, offset, order);
     for (int i = 0; i < n; ++i) unload(order[i]);
-    if (n >= 0) start = reserve(sdram, s.plan.bytes, s.plan.align, k);
+    if (n >= 0) start = reserve(sdram, s.plan.bytes, s.plan.align, k, offset);
     if (start) {
         stages_start();
         Path path;
@@ -1381,6 +1422,18 @@ void load(u32 k, u32 named) {
     else audio_publish(k);
 }
 
+// preload slots=<n>, then a load line per enabled slot in the index's order (each pinned once
+// resident), then pinned=<bit per slot>.
+void preload() {
+    emit(put(0, "preload slots=", slot_count));
+    for (u32 k = 0; k < slot_count; ++k) {
+        const Slot& s = slots[k];
+        if (static_cast<int>(s.registered) >= 1 && s.plan.bytes && !resident(k) && !s.reason) load(k, pinned);
+        if (resident(k)) pinned |= 1u << k;
+    }
+    emit(hex(0, "pinned=", pinned));
+}
+
 // job <n> t=<ticks> tracks=<changed, bit per track> sp=<sp> waited-ms=<since the first change>,
 // the changes, the engine table, then a load line for each slot a track names that is not
 // resident (a failed one again only for 17), release lines before it as needed, and
@@ -1400,12 +1453,13 @@ void residency_job(u32) {
     const u32 named = named_slots();
     for (u32 k = 0; k < slot_count; ++k)
         if (named >> k & 1) slots[k].used = t;
+    if (kPreload && jobs == 1) preload();
     for (u32 track = 0; track < 8; ++track)
         for (u32 k = 0, e = engine_at(track); k < slot_count; ++k) {
             const Slot& s = slots[k];
             if (s.engine == e && static_cast<int>(s.registered) >= 1 && s.plan.bytes && !resident(k) &&
                 (!s.reason || s.reason == 17))
-                load(k, named | named_slots());
+                load(k, named | named_slots() | pinned);
         }
     u32 loaded = 0;
     for (u32 k = 0; k < slot_count; ++k) loaded |= static_cast<u32>(resident(k)) << k;
@@ -1777,6 +1831,7 @@ void gui_slot(u32 k) {
         for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
         descs[k] = at_address(o.at);
         cursor = o.end;
+        s.plan = o.plan;  // the audio part's, read only preloading (gui_preload)
         if (!o.display) {  // the part page, unless the audio role's word says it failed (follow_audio)
             Display& v = displays[k];
             kept[k] = o.record;
@@ -1788,7 +1843,7 @@ void gui_slot(u32 k) {
             display_layout(v, o.renderer);
         }
     }
-    s.record.factory = reinterpret_cast<const char*>(kFactories[k]);  // never called on this role
+    s.record.factory = reinterpret_cast<const char*>(kFactories[k]);  // called here only by the benchmark (gui_preload)
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
@@ -1823,6 +1878,18 @@ void gui_reregister(u32 k) {
     Slot& s = slots[k];
     if (sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
 }
+// Preloading, for the benchmark (stock's diagnostic runs on this role): every enabled slot's
+// audio part, in the index's order, into the room above the GUI's own sections, as the audio
+// role places it (load, its log lines included); the slot's factory then gives the part's
+// voices here too. Pinned; nothing here releases a part.
+void gui_preload() {
+    sdram.base = align_up(cursor, kLine);
+    sdram.end = kAreaLimit && kAreaLimit < area_end() - sdram.base ? sdram.base + kAreaLimit : area_end();
+    sdram.count = 0;
+    emit(put(put(arena_line(), kAreaLimit ? " (limited)" : ""),
+             " (gui)"));
+    preload();
+}
 bool gui_loaded;
 void gui_load_all() {
     if (gui_loaded) {
@@ -1837,6 +1904,7 @@ void gui_load_all() {
         catch_audio();
         for (u32 k = 0; k < slot_count; ++k) gui_slot(k);
         emit(put(put(put(0, "gui used=", cursor - area_base()), " ms="), gui_ticks * 328 / 1000));
+        if (kPreload) gui_preload();
     }
 }
 
@@ -1903,6 +1971,21 @@ void note_catalog(u32 k, u32 id, bool admitted) {
     emit(put(put(at, " svg=", svg), admitted ? " admitted" : " refused"));
 }
 bool presets_noted;
+
+// The benchmark's look at a loaded machine (benchmark.cpp sdk_benchmark_loaded; the
+// diagnostic runs on the GUI role, which places the parts only preloading, gui_preload): 0
+// past the last slot; 1 when slot k registered, loaded and is resident now on this role (its
+// ID, engine number and the slot's factory, which gives the runtime's proxies, written when
+// asked); else 2. Never reads a file.
+int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {
+    if (k >= slot_count) return 0;
+    const Slot& s = slots[k];
+    if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;
+    if (id) *id = s.id;
+    if (engine) *engine = s.engine;
+    if (factory) *factory = kFactories[k];
+    return 1;
+}
 }
 
 // Every role's first event fills the searched tables; the audio role's synth initializer
@@ -1915,6 +1998,7 @@ void sdk_loader_event(u32 kind) {
     record(kind);
     if (kind == kScreens && !audio_role) {
         gui_load_all();
+        if (kPreload) sdk_benchmark_loaded = benchmark_slot;
         format_events();
         save(true);
         return;

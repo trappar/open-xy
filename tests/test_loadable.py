@@ -543,6 +543,34 @@ class OnDemand(unittest.TestCase):
         self.assertEqual(a.reserve(0x200, 0x200, 'e'), 0x1000)
         self.assertEqual(a.reserve(0x10, 0x400, 'f'), None)  # 0x1400 is the end
 
+    def test_a_period_places_each_part_at_its_own_offset_whatever_came_before(self):
+        # --loadable-period: the offset comes from the ID alone, on a line and the alignment.
+        offset = L.placement_offset('bloom', 32, 16384)
+        self.assertEqual(offset, L.placement_offset('bloom', 32, 16384))
+        self.assertTrue(0 <= offset < 16384 and offset % 32 == 0)
+        self.assertEqual(L.placement_offset('bloom', 32, 0), 0)
+        self.assertEqual(L.placement_offset('bloom', 4096, 16384) % 4096, 0)
+        self.assertNotEqual(L.placement_offset('bloom', 32, 16384), L.placement_offset('fm2op', 32, 16384))
+        plans = [('bloom', 0x6000, 32), ('fm2op', 0x3000, 32)]
+        starts = {}
+        for order in (plans, plans[::-1]):
+            r = L.Residency(L.Arena(0x8d31fba0, 0x8d500000, period=16384), order)
+            for _kind, k, at in r.job([0, 1, None, None, None, None, None, None], 1):
+                starts.setdefault(order[k][0], set()).add(at % 16384)
+                self.assertEqual(at % 16384, L.placement_offset(order[k][0], 32, 16384))
+        self.assertEqual({id: len(s) for id, s in starts.items()}, {'bloom': 1, 'fm2op': 1})
+        for bad in (2048, 12288, 1 << 17, -1):
+            with self.assertRaises(ValueError), tempfile.TemporaryDirectory() as folder:
+                L.generate(folder, [machine('sift')], '/yaffs2', period=bad)
+        with tempfile.TemporaryDirectory() as folder:
+            text = L.generate(folder, [machine('sift')], '/yaffs2', period=16384).read_text()
+        self.assertIn('const u32 kPeriod = 16384;', text)
+        # The runtime's offset is the same FNV-1a over the ID, and both of a load's trials use it.
+        self.assertIn('h = (h ^ static_cast<u8>(id[i])) * 0x01000193u;', text)
+        self.assertIn('return (h % (kPeriod / kLine) * kLine) & ~(align - 1);', text)
+        self.assertIn('const int n = victims(named, s.plan.bytes, s.plan.align, offset, order);', text)
+        self.assertIn('start = reserve(sdram, s.plan.bytes, s.plan.align, k, offset);', text)
+
     def test_least_recently_used_unused_machine_goes_first(self):
         plans = [('a', 0x100, 32), ('b', 0x100, 32), ('c', 0x100, 32), ('d', 0x100, 32)]
         r = L.Residency(L.Arena(0, 0x300), plans)
@@ -612,6 +640,13 @@ class OnDemand(unittest.TestCase):
         for head in ('void* factory_of(u32 k, u32 index) {', 'int proxy_render(void* self'):
             self.assertNotIn('load(', body(head))
             self.assertNotIn('file_', body(head))
+        # A render's bookkeeping (clock, peak scan, the audio word) runs on a slot's first
+        # renders, then one in kSampled, so a loaded voice renders about as a built-in one.
+        render = body('int proxy_render(void* self')
+        self.assertIn('const u32 kTracked = 8, kSampled = 64;', text)
+        self.assertLess(render.index('if (renders > kTracked && renders % kSampled) return result;'),
+                        render.index('sdk_voice_ticks()'))
+        self.assertLess(render.index('return result;'), render.index('audio_publish(k);'))
         # A load gives the slot its factory only after the streamed part's CRC and cache sync.
         load = body('void load(u32 k, u32 named) {')
         self.assertLess(load.index('stream_part(file, s.plan, start)'), load.index('s.factory = reinterpret_cast<Factory>'))
@@ -641,6 +676,43 @@ class OnDemand(unittest.TestCase):
         self.assertIn('record(kProject, mask, sdk_companion_outcome);', body('void sdk_loader_project(void* project) {'))
         self.assertIn('{"none", "ignored", "stale", "other", "applied"}', text)
         self.assertNotIn('probe', text)
+
+    def test_preloading_places_every_enabled_machine_in_index_order_for_the_benchmark(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIn('const bool kPreload = false;', L.generate(folder, [machine('sift')], '/yaffs2').read_text())
+            text = L.generate(folder, [machine('sift')], '/yaffs2', preload=True).read_text()
+        body = lambda head: text[text.index(head):][:text[text.index(head):].index('\n}\n')]
+        self.assertIn('const bool kPreload = true;', text)
+        # At the first job, before what the tracks name: each enabled slot in order, pinned once placed.
+        job = body('void residency_job(u32) {')
+        self.assertLess(job.index('if (kPreload && jobs == 1) preload();'), job.index('for (u32 track = 0; track < 8; ++track)\n'))
+        self.assertIn('load(k, named | named_slots() | pinned);', job)
+        preload = body('void preload() {')
+        self.assertIn('for (u32 k = 0; k < slot_count; ++k) {', preload)
+        self.assertIn('if (resident(k)) pinned |= 1u << k;', preload)
+        # Stock's diagnostic runs on the GUI role (https://github.com/trappar/xy-forever/issues/75:
+        # the audio role's log showed no change from its runs, and every loaded row was
+        # missing): that role also plans each audio part and, after its own sections, places
+        # them all the same way.
+        self.assertIn('if (same(row, kTags[t]) && (audio_role ? t != kGuip : t != kAudp || kPreload))', text)
+        place = body('u32 place(const Slot& s, File* file, Placed& o) {')
+        self.assertLess(place.index('if (audio_role || kPreload) {'), place.index('if (!audio_role) {'))
+        self.assertIn('s.plan = o.plan;', body('void gui_slot(u32 k) {'))
+        gui = body('void gui_preload() {')
+        self.assertIn('sdram.base = align_up(cursor, kLine);', gui)
+        self.assertIn('preload();', gui)
+        load_all = body('void gui_load_all() {')
+        self.assertLess(load_all.index('gui_slot(k);'), load_all.index('if (kPreload) gui_preload();'))
+        # The benchmark's look at a slot reads no file and answers only for one resident on its
+        # role; the GUI role hands it to the benchmark only preloading.
+        lookup = body('int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {')
+        self.assertNotIn('file_', lookup)
+        self.assertIn('if (k >= slot_count) return 0;', lookup)
+        self.assertIn('if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;', lookup)
+        self.assertIn('*factory = kFactories[k];', lookup)
+        self.assertIn('if (kPreload) sdk_benchmark_loaded = benchmark_slot;', body('void sdk_loader_event(u32 kind) {'))
+        with self.assertRaises(ValueError):
+            L.generate(tempfile.gettempdir(), [machine('sift')], '/yaffs2', preload=1)
 
 
 @unittest.skipUnless(blackfin_tools(), 'No Blackfin binutils in local/toolchain (set OPXY_TEST_COMPILER)')

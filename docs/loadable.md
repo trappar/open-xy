@@ -135,6 +135,20 @@ not resident (one that failed, again only for 17):
   called into freed memory, whether or not stock silenced it at the engine change. A note that
   starts on a machine not loaded yet is silent until the next note after the load.
 - **Names.** The audio role's parameter names come from `DESC`, never from a part.
+- **Preload.** A development build with `--loadable-preload` (for [profiling](profiling.md#loaded-machines-and-the-mixed-run))
+  places, at its first job, every enabled slot in the index's order before what the tracks name,
+  so the arena's layout follows `machines.txt` (first fit from an empty arena), and pins those
+  slots: they are never released. The GUI role then hands the benchmark its slots in the
+  index's order (`sdk_benchmark_loaded`: a slot's ID, engine number and factory, only while it is
+  placed; it reads no file).
+- **Period.** A development build with `--loadable-period BYTES` (a power of two from 4096 to
+  65536) starts each part at a fixed address modulo BYTES instead of at its alignment: an
+  offset from the machine's ID (FNV-1a, on a cache line and the part's alignment;
+  `placement_offset`), so the L1 cache sets its code takes don't depend on which parts were
+  placed before it, and different machines' usually differ. 16384 covers the BF707's L1
+  caches as stock sets them up: a 16 KiB instruction cache, 4-way, and a 16 KiB data cache in
+  data bank A only, bank B being all SRAM ([xy-forever#166](https://github.com/trappar/xy-forever/issues/166)),
+  with 32-byte lines. It costs up to BYTES less 32 of padding per part. The arena lines add `period=`.
 
 ## The index
 
@@ -183,11 +197,12 @@ version, 6 ABI major, 7 ABI minor newer, 8 other device, 9 other stock OS, 10 ki
 or `index missing`), each problem line (`index line <n> malformed | duplicate | no free slot`),
 one line per slot (`slot <k> <id> line= engine= page= ready ms= name= need=<room> align=
 file=<bytes> fixups= bytes=<prefix read> read-us= check-us= place-us= sync-us= registered=`, or
-`... failed reason=<n> [needs=<capability>] registered=`) and `arena at= bytes= [(limited)]`.
+`... failed reason=<n> [needs=<capability>] registered=`) and `arena at= bytes= [period=] [(limited)]`.
 Then per job: `job <n> t= tracks=<changed, bit per track> sp= waited-ms=<since the first
 change>`; per change of tracks 0-7 `c t= tr=<track> <before>><after> n=<number> x=<extra>
 sp=<stack pointer> at=<1: 0xa0, 2: offline>` (before and after from A's engine table);
-`engines <tracks 0-7>`; `release <k> <id> t= idle-ms=<since its last use> at= used= free=
+`engines <tracks 0-7>`; at the first job of a build with `--loadable-preload`, `preload slots=<n>`, a
+`load` line per enabled slot and `pinned=<bit per slot>`; `release <k> <id> t= idle-ms=<since its last use> at= used= free=
 largest=` per release; `load <k> <id> t= ms= at= used= bytes= read-us= check-us= place-us=
 sync-us= free= largest=` per load (the file's bytes and each stage's time: reading, the CRC,
 fix-ups and zeroing, the cache sync of the code; the cycle clock taken as 400 MHz) or `load <k>
@@ -204,12 +219,16 @@ failed, `... name= audio reason=<n> shows=<id>: <message>`, then `screen= regist
 that arrives later for a slot with a part page adds `gui slot <k> <id> t= audio reason=<n>
 shows=<id>: <message> display=generic reason=failed rebuilt= svg=`, and `... audio reason=0
 shows=<id>: its page display=part reason=ok rebuilt= svg=` when a later word clears it), `gui used=
-ms=` (the GUI role's total read and check time), boot and project events (a project load:
+ms=` (the GUI role's total read and check time), in a build with `--loadable-preload` (the
+benchmark runs on this role) `arena at= bytes= (gui)`, `preload slots=<n>`, a `load` line per enabled slot
+and `pinned=`, as on the audio role, boot and project events (a project load:
 `project-load uses=<bit per slot> companion=<none | ignored | stale | other | applied>`, the
 slots its patterns name after its companion, and what the companion reader made of it: no
 companion, invalid or nothing for this firmware, the project saved since without it (by
 stock, which opens every engine above 32 as Prism and keeps that), a machines section for
 other firmware, or applied), and every few
 seconds a line per slot whose tracks or audio word changed (`s t= slot= <id> tracks= |
-audio reason= factory= renders= starts= peak-bits=`). Both logs are kept in RAM (at most
+audio reason= factory= renders= starts= peak-bits=`; the counts saturate, and the peak is
+the output's over a slot's first 8 renders and one in 64 after, which keeps a loaded voice's
+render as cheap as a built-in one's). Both logs are kept in RAM (at most
 16 KiB, then `full`) and rewritten whole.

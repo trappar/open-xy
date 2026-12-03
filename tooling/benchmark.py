@@ -1,5 +1,6 @@
 """Generate diagnostic workloads from the same collection as the firmware."""
 from pathlib import Path
+import re
 import struct
 
 from . import track_stage
@@ -18,13 +19,45 @@ SWEEP = 'opxy-synth-c8-sweep-v1'
 # A synth's track stage, after its synth runs: the stage callback alone on a state of its
 # own (track_stage_voice.cpp.in), reported at the callback metric effects use.
 STAGE, STAGE_METRIC = 'opxy-synth-stage-v1', 7
+# Several different synths playing together (benchmark.cpp mix_run): the build's first
+# MIX_PARTS synths, MIX_NOTES held notes each, their renders timed together per block. The
+# whole goes to record MIX_METRIC, each machine's share to MIX_FIRST_METRIC + its place.
+MIX = 'opxy-synth-mix-v1'
+MIX_PARTS, MIX_NOTES, MIX_METRIC, MIX_FIRST_METRIC = 5, 2, 3, 10
 
 STOCK = [('prism', 18), ('simple', 32), ('hardsync', 19), ('dissolve', 20),
          ('axis', 22), ('organ', 6), ('epiano', 7), ('wavetable', 31), ('chord', 13)]
 
 
-def benchmarked(machines):
-    return [m for m in machines if m.kind in METHODS]
+def loaded(m):
+    return getattr(m, 'loadable', False)
+
+
+def benchmarked(machines, preload=False):
+    """The machines with benchmark runs, in run order: every built-in one in the order of
+    its records (by kind, then ID: machines.record_order), then, in a build that preloads
+    them (--loadable-preload), each loaded synth in the order of machines.txt, which the
+    runtime gives the benchmark (benchmark.hpp sdk_benchmark_loaded)."""
+    built = [m for m in record_order([m for m in machines if not loaded(m)]) if m.kind in METHODS]
+    filed = sorted((m for m in machines if loaded(m) and m.kind in METHODS), key=lambda m: m.loadable)
+    return built + (filed if preload else [])
+
+
+def mix_parts(machines, preload=False):
+    """The mixed workload's synths, in run order: the first MIX_PARTS. None below two."""
+    synths = [m for m in benchmarked(machines, preload) if m.kind == 'synth'][:MIX_PARTS]
+    return synths if len(synths) >= 2 else []
+
+
+def mix_case(machines, preload=False):
+    """The mixed run's case, after every machine's, or None."""
+    parts = mix_parts(machines, preload)
+    if not parts:
+        return None
+    return dict(name='mixed: ' + '+'.join(m.id for m in parts), source='mix', kind='mix', benchmark=MIX,
+                metric=MIX_METRIC, notes=MIX_NOTES,
+                mix=[dict(name=m.id, metric=MIX_FIRST_METRIC + i, loaded=bool(loaded(m)))
+                     for i, m in enumerate(parts)])
 
 
 # A drum run's levels, in the order the workload plays them: every control of the voice.
@@ -59,18 +92,22 @@ def sweep_settings(m):
     return result
 
 
-def cases(machines, sweep=False):
-    """The reports a run sends, in order: stock's nine, then each machine's, in the order
-    of its records (by kind, then ID: machines.record_order); in a sweep
-    build a synth's swept settings follow its standard run, then one run with every
+def cases(machines, sweep=False, preload=False):
+    """The reports a run sends, in order: stock's nine, then each machine's (benchmarked); in
+    a sweep build a synth's swept settings follow its standard run, then one run with every
     control at the position that ran heaviest (combined_positions); a synth with a track
-    stage then runs its stage."""
+    stage then runs its stage. A loaded synth (with `preload`) has its standard run only,
+    marked loaded: its file has no sweep. With two or more synths, the mixed run comes last
+    (mix_case)."""
     result = [dict(name=name, engine=engine, source='stock') for name, engine in STOCK]
-    for m in benchmarked(record_order(machines)):
+    for m in benchmarked(machines, preload):
         case = dict(name=m.id, engine=m.identity.get('engine', m.identity.get('effect')), source='sdk',
                     kind=m.kind, benchmark=METHODS[m.kind][0], metric=METHODS[m.kind][1])
         if m.kind == 'drum':
             result += [dict(case, drum=run) for run in drum_cases(m)]
+            continue
+        if loaded(m):
+            result.append(dict(case, loaded=True))
             continue
         result.append(case)
         swept = sweep_settings(m) if sweep and m.kind == 'synth' else []
@@ -81,7 +118,8 @@ def cases(machines, sweep=False):
             result.append(dict(case, benchmark=SWEEP, combined=True))
         if track_stage.track_stage(m) is not None:
             result.append(dict(case, benchmark=STAGE, metric=STAGE_METRIC, stage=True))
-    return result
+    mixed = mix_case(machines, preload)
+    return result + ([mixed] if mixed else [])
 
 
 def position(setting):
@@ -108,7 +146,9 @@ def drum_label(run):
 
 def case_label(case):
     """What a case ran, as people read it: a swept setting, the combined run, a synth's
-    midpoint run or a callback's defaults."""
+    midpoint run, a callback's defaults or the mixed run."""
+    if case.get('kind') == 'mix':
+        return f"{len(case['mix'])} synths, {case['notes']} notes each, together"
     if case.get('drum'):
         return drum_label(case['drum'])
     if case.get('setting'):
@@ -129,6 +169,44 @@ def case_key(case):
     return f"{case['name']}{control} {case_label(case)}"
 
 
+def mix_stages(case):
+    """The mixed run's records as people read them: {metric: label}, the whole and each
+    machine's share."""
+    return {case['metric']: 'mixed total', **{p['metric']: p['name'] + ' in the mix' for p in case['mix']}}
+
+
+# A role's log line for a placed part (loadable.cpp.in load): its slot, ID and address.
+LOAD_LINE = re.compile(r'^load \d+ ([a-z][a-z0-9_]*) t=\d+ ms=\d+ at=([0-9a-f]{8}) ', re.M)
+
+
+def loaded_addresses(log):
+    """{machine ID: [address, ...]} from the GUI role's log (loader.log), where the
+    benchmark runs and a preloading build places every loaded part (gui_preload), each
+    distinct address in the order its parts were placed."""
+    found = {}
+    for id, at in LOAD_LINE.findall(log):
+        if '0x' + at not in found.setdefault(id, []):
+            found[id].append('0x' + at)
+    return found
+
+
+def placement_lines(report, log=None):
+    """How each benchmarked machine was placed, as people read it: from the compile
+    report's benchmark_placement and, given the GUI role's log, a loaded part's address."""
+    addresses = loaded_addresses(log) if log else {}
+    lines = []
+    for id, placed in report.get('benchmark_placement', {}).items():
+        if placed['placement'] == 'loaded':
+            at = addresses.get(id)
+            lines.append(f"{id}: loaded, line {placed['line']} of machines.txt, {placed['used_bytes']} bytes placed, "
+                         + (f"at {', '.join(at)}" if at else "at the address of its load line in loader.log"))
+        else:
+            entries = [f"{e} at {placed[e]['address']} ({placed[e]['bytes']} bytes)" for e in ('factory', 'render')
+                       if e in placed]
+            lines.append(f"{id}: built in" + (', ' + ', '.join(entries) if entries else ''))
+    return lines
+
+
 def combined_positions(results):
     """The positions a machine's combined run used, from that capture's swept results
     ((setting, encoded average) in run order): each control's heaviest, the first of
@@ -146,7 +224,8 @@ def runs(m, sweep=False):
     """A machine's diagnostic runs, as its record (tooling/records.py) lists them for
     benchmark.cpp: the declarations they need, a row per run (benchmark.hpp Run), and in a
     sweep build a synth's swept settings (Setting) and its controls' defaults beside them
-    (else no settings and None). None for a machine without runs (a player)."""
+    (else no settings and None). A synth's standard run names its factory, for the mixed
+    workload. None for a machine without runs (a player)."""
     if m.kind not in METHODS:
         return None
     declarations, rows, settings, defaults = [], [], [], None
@@ -170,7 +249,11 @@ def runs(m, sweep=False):
     if m.kind != 'synth':
         callback = p + '_benchmark'
         declarations.append(f'opxy::benchmark::Stats {callback}() __asm__("{callback}");')
-    rows.append(f'{{"{m.id}", {id_symbol}, {p}_ready, {callback}, {METHODS[m.kind][1]}, nullptr, 0}}')
+    if m.kind == 'synth':
+        declarations.append(f'void* {p}_factory(opxy::u32) __asm__("{p}_factory");')
+        rows.append(f'{{"{m.id}", {id_symbol}, {p}_ready, nullptr, {METHODS[m.kind][1]}, nullptr, 0, {p}_factory}}')
+    else:
+        rows.append(f'{{"{m.id}", {id_symbol}, {p}_ready, {callback}, {METHODS[m.kind][1]}, nullptr, 0}}')
     if m.kind == 'synth' and track_stage.track_stage(m) is not None:
         stage = track_stage.benchmark_symbol(m)
         declarations.append(f'opxy::benchmark::Stats {stage}() __asm__("{stage}");')

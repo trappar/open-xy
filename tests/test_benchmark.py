@@ -157,6 +157,82 @@ class Benchmark(unittest.TestCase):
         self.assertIn('- probestage: its track stage run failed or was silent', text)
         self.assertIn('- probestage: heaviest 1.526% at midpoint (stock) in this run.', text)
 
+    def test_a_preloaded_synth_runs_once_and_the_mixed_run_comes_last(self):
+        from tooling.benchmark import MIX, case_key, case_label
+        synth = fixture('probesynth')
+        built = replace(synth, id='built', identity=dict(engine=46, page=91))
+        filed = replace(synth, id='filed', identity=dict(engine=77, page=92), loadable=1)
+        # Without preloading, a loaded synth has no run, and one synth makes no mix.
+        plain = cases([filed, built], sweep=True)
+        self.assertEqual({c['name'] for c in plain[9:]}, {'built'})
+        own = cases([filed, built], sweep=True, preload=True)[9:]
+        # After every record's runs, the loaded synth's standard run only: its file has no sweep.
+        self.assertEqual(own[-2], dict(name='filed', engine=77, source='sdk', kind='synth',
+                                       benchmark='opxy-synth-c8-v1', metric=5, loaded=True))
+        self.assertEqual([c['name'] for c in own[:-2]], ['built'] * (len(own) - 2))
+        mixed = own[-1]
+        self.assertEqual((mixed['name'], mixed['source'], mixed['benchmark'], mixed['metric']),
+                         ('mixed: built+filed', 'mix', MIX, 3))
+        self.assertEqual([(p['name'], p['metric'], p['loaded']) for p in mixed['mix']],
+                         [('built', 10, False), ('filed', 11, True)])
+        self.assertEqual(case_key(mixed), 'mixed: built+filed')
+        self.assertEqual(case_label(mixed), '2 synths, 2 notes each, together')
+        # The first five synths in run order; an effect is never a part.
+        many = [replace(synth, id=f'synth{i}', identity=dict(engine=40 + i, page=90 + i)) for i in range(7)]
+        mixed = cases([fixture('probefx'), *many])[-1]
+        self.assertEqual([p['name'] for p in mixed['mix']], [f'synth{i}' for i in range(5)])
+        # Loaded synths follow machines.txt, the order the runtime gives their slots.
+        later = replace(filed, id='later', identity=dict(engine=78, page=93), loadable=2)
+        self.assertEqual([c['name'] for c in cases([later, filed], preload=True)[9:]],
+                         ['filed', 'later', 'mixed: filed+later'])
+        with tempfile.TemporaryDirectory() as folder:
+            # A synth's standard run names its factory, for the mix; its stage run doesn't.
+            source = generate(folder, [built]).read_text(encoding='utf-8')
+            self.assertEqual(rows(source, 'benchmark_runs'),
+                             ['{"built", built_engine_id, built_ready, nullptr, 5, nullptr, 0, built_factory},'])
+            self.assertIn('void* built_factory(opxy::u32) __asm__("built_factory");', source)
+            stage = generate(folder, [fixture('probestage')]).read_text(encoding='utf-8')
+            self.assertTrue(rows(stage, 'benchmark_runs')[1].endswith(', 7, nullptr, 0},'))
+            self.assertNotIn('_factory', generate(folder, [fixture('probefx')]).read_text(encoding='utf-8'))
+        runtime = (Path(__file__).resolve().parents[1] / 'sdk/platform/opxy-1.2.1/benchmark.cpp').read_text(encoding='utf-8')
+        self.assertIn('const u32 kMixParts = 5, kMixNotes = 2, kMixMetric = 3, kMixFirstMetric = 10,', runtime)
+
+    def test_the_readout_lists_the_mix_and_each_machines_share(self):
+        from tools.benchmark import readout
+        synth = fixture('probesynth')
+        built = replace(synth, id='built', identity=dict(engine=46, page=91))
+        filed = replace(synth, id='filed', identity=dict(engine=77, page=92), loadable=1)
+        expected = cases([built, filed], preload=True)
+        def frame(averages):
+            return dict(command=0x94, route=0x12, payload_hex=b''.join(
+                struct.pack('>HHH', 2 * averages.get(i, 1000), averages.get(i, 1000), 1451) for i in range(20)).hex())
+        frames = [frame({}) for _ in expected[:-1]] + [frame({3: 6000, 10: 2000, 11: 4000})]
+        text = '\n'.join(readout(decode(dict(complete=True, errors=[], frames=frames), expected)))
+        self.assertIn('| filed | whole voice, loaded | midpoint (stock) | 1.526% | 3.052% |', text)
+        self.assertIn('| mixed: built+filed | renders together | 2 synths, 2 notes each, together | 9.155% | 18.311% |', text)
+        self.assertIn('| built in the mix | its renders | 2 synths, 2 notes each, together | 3.052% | 6.104% |', text)
+        self.assertIn('| filed in the mix | its renders | 2 synths, 2 notes each, together | 6.104% | 12.207% |', text)
+        # The mix is no machine's figure.
+        self.assertNotIn('- mixed', text)
+
+    def test_placement_reads_the_compile_report_and_the_gui_log(self):
+        from tooling.benchmark import loaded_addresses, placement_lines
+        log = ('preload slots=2\n'
+               'load 0 bloom t=1200 ms=40 at=00a40000 used=81920 bytes=90000 read-us=1 check-us=1 place-us=1 sync-us=1 free=1 largest=1\n'
+               'load 1 macroosc t=1300 ms=9 at=00a54000 used=20480 bytes=30000 read-us=1 check-us=1 place-us=1 sync-us=1 free=1 largest=1\n'
+               'load 1 macroosc t=1400 failed reason=17 need=20480 free=0 largest=0\n'
+               'pinned=00000003\n')
+        self.assertEqual(loaded_addresses(log), {'bloom': ['0x00a40000'], 'macroosc': ['0x00a54000']})
+        report = dict(benchmark_placement={
+            'fm2op': dict(placement='built in', factory=dict(address='0x00a01000', bytes=40),
+                          render=dict(address='0x00a01100', bytes=300)),
+            'bloom': dict(placement='loaded', line=1, used_bytes=81920, image_bytes=70000, align=32)})
+        self.assertEqual(placement_lines(report, log),
+                         ['fm2op: built in, factory at 0x00a01000 (40 bytes), render at 0x00a01100 (300 bytes)',
+                          'bloom: loaded, line 1 of machines.txt, 81920 bytes placed, at 0x00a40000'])
+        self.assertIn('at the address of its load line in loader.log', placement_lines(report)[1])
+        self.assertEqual(placement_lines({}), [])
+
     def test_list_controls_name_their_option(self):
         from tooling.benchmark import position
         self.assertEqual(position(dict(control=1, label='Octave', value=7, option='+2')), 'Octave +2')

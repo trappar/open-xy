@@ -239,19 +239,44 @@ def folder_of(root):
     return f'{root}/{FOLDER}'
 
 
-def generate(directory, machines, root, area_limit=0):
+def placement_offset(id, align, period):
+    """Where a machine's audio part starts modulo `period` (--loadable-period; loadable.cpp.in
+    spread): from its ID alone (FNV-1a), on a cache line and its alignment, so the cache sets
+    its code takes don't depend on the parts placed before it, and different machines'
+    usually differ. 0 without a period."""
+    if not period:
+        return 0
+    h = 0x811c9dc5
+    for b in id.encode('ascii')[:16]:
+        h = ((h ^ b) * 0x01000193) & 0xffffffff
+    return h % (period // LINE) * LINE & ~(align - 1)
+
+
+def check_period(period):
+    require(type(period) is int and (period == 0 or MAX_ALIGN <= period <= 65536 and period & (period - 1) == 0),
+            'The loadable period must be 0 or a power of two from 4096 to 65536 bytes')
+
+
+def generate(directory, machines, root, area_limit=0, preload=False, period=0):
     """loadable.cpp: the runtime (index, slots, loader, export table, the generic page and
     the searched tables). It holds nothing per loadable machine on either role; it is
     sized only by the number of built-in machines, whose table rows it copies
     (machine_tables.cpp builds them from their records). A nonzero
     `area_limit` (bytes; a development build's --loadable-area) caps the audio role's
-    arena, so a test can need more room than there is."""
+    arena, so a test can need more room than there is. `preload` (--loadable-preload) has
+    the audio role's first load job place every enabled machine in the index's order and
+    keep it placed, so a profiling build measures loaded machines at a layout machines.txt
+    decides. A nonzero `period` (--loadable-period) starts each part at its ID's
+    placement_offset modulo `period`."""
     require(type(area_limit) is int and 0 <= area_limit < 1 << 31, 'The loadable area limit must be a byte count')
+    require(type(preload) is bool, 'Preload must be a boolean')
+    check_period(period)
     folder = folder_of(root)
     declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_NAMES)]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
                   STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1, AREA_LIMIT=area_limit,
+                  PRELOAD='true' if preload else 'false', PERIOD=period,
                   ASSET=GENERIC_ASSET, MESSAGES=', '.join('"' + MESSAGES.get(r, 'did not load') + '"' for r in range(32)),
                   DISPLAY_REASONS=', '.join('"' + DISPLAY_REASONS.get(r, str(r)) + '"' for r in range(32)),
                   EXPORTS=', '.join(f'reinterpret_cast<const void*>(&sdk_export_{k})' for k in range(len(EXPORT_NAMES))))
@@ -808,13 +833,13 @@ class Arena:
     """The audio role's arena (loadable.cpp.in reserve, release, free_bytes): blocks
     [at, end, owner] by address in [base, end); its free space is the gaps between them,
     so a released block merges with its free neighbours. First fit, at most `capacity`
-    blocks."""
+    blocks; with a `period`, a block starts at its `offset` modulo it."""
 
-    def __init__(self, base, end, capacity=SLOTS):
-        self.base, self.end, self.capacity, self.blocks = base, end, capacity, []
+    def __init__(self, base, end, capacity=SLOTS, period=0):
+        self.base, self.end, self.capacity, self.period, self.blocks = base, end, capacity, period, []
 
     def copy(self):
-        other = Arena(self.base, self.end, self.capacity)
+        other = Arena(self.base, self.end, self.capacity, self.period)
         other.blocks = list(self.blocks)
         return other
 
@@ -824,11 +849,11 @@ class Arena:
             yield start, at
             start = end
 
-    def reserve(self, size, align, owner):
+    def reserve(self, size, align, owner, offset=0):
         if len(self.blocks) == self.capacity:
             return None
         for i, (start, limit) in enumerate(self.gaps()):
-            at = -(-start // align) * align
+            at = start + (offset - start) % self.period if self.period else -(-start // align) * align
             if at + size <= limit:
                 self.blocks.insert(i, (at, at + size, owner))
                 return at
@@ -860,9 +885,9 @@ class Residency:
     def render(self, slot, now):
         self.used[slot] = now
 
-    def victims(self, named, size, align):
+    def victims(self, named, size, align, offset=0):
         trial, order = self.arena.copy(), []
-        while trial.reserve(size, align, None) is None:
+        while trial.reserve(size, align, None, offset) is None:
             candidates = [k for k in self.at if k not in named and k not in order]
             if not candidates:
                 return None
@@ -877,12 +902,13 @@ class Residency:
         for k in tracks:
             if k is None or k in self.at or self.reason.get(k, 0) not in (0, 17):
                 continue
-            _id, size, align = self.plans[k]
-            order = self.victims(named, size, align)
+            id, size, align = self.plans[k]
+            offset = placement_offset(id, align, self.arena.period)
+            order = self.victims(named, size, align, offset)
             for v in order or ():
                 self.arena.release(self.at.pop(v))
                 events.append(('release', v))
-            at = self.arena.reserve(size, align, k) if order is not None else None
+            at = self.arena.reserve(size, align, k, offset) if order is not None else None
             reason = 17 if at is None else self.refuse.get(k, 0)
             if reason and at is not None:
                 self.arena.release(at)

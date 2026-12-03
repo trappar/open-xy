@@ -27,6 +27,7 @@ void benchmark_one(void* controller, const Test* test, u32 index, u32 total) {
 }
 
 extern "C" {
+opxy::u32 sdk_benchmark_cycles() { return 0; }  // the mixed run's clock; one synth makes no mix
 const char unfamiliar_engine_id[] = "engine";
 int unfamiliar_ready() { return available && !(lose_after_stock && calls >= 9); }
 }

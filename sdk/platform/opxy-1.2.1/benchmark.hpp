@@ -3,6 +3,12 @@
 #include <opxy/transport.hpp>
 #include <opxy/sample.hpp>
 extern "C" opxy::u32 sdk_benchmark_cycles() __asm__("sdk_benchmark_cycles");
+// A loaded synth's slot for the benchmark, set by the runtime in a build with
+// --loadable-preload (loadable.cpp.in benchmark_slot), else null: 0 past the last slot;
+// 1 when the slot's machine can be measured now (its ID, engine number and factory written);
+// 2 when it can't. Defined in benchmark.cpp.
+extern "C" int (*volatile sdk_benchmark_loaded)(opxy::u32 slot, const char** id, opxy::u32* engine,
+                                                void* (**factory)(opxy::u32)) __asm__("sdk_benchmark_loaded");
 
 namespace opxy { namespace benchmark {
 struct Stats {
@@ -22,7 +28,8 @@ struct Stats {
 inline u32 cycles() { return sdk_benchmark_cycles(); }
 // One diagnostic run in a machine's record (machine_record.hpp): a machine's isolated
 // callback, one of a drum kit's runs (run, with its argument) or, with neither, a
-// synth through stock's runner; reported at `metric`.
+// synth through stock's runner; reported at `metric`. A synth's standard run also names its
+// factory, for the mixed workload.
 struct Run {
     const char* name;
     const char* id;  // absolute symbol: the engine or effect ID
@@ -31,6 +38,7 @@ struct Run {
     u32 metric;
     Stats (*run)(u32);
     u32 argument;
+    void* (*factory)(u32);
 };
 // A swept synth control's setting in a sweep build (tooling/benchmark.py sweep_settings).
 struct Setting {
