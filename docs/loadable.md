@@ -5,7 +5,8 @@ Steps 1-3 of the [standard](loadable-standard.md). `sdk.py build --loadable <id>
 (standard version 3) `<id>.xymod`, and writes the index that numbers it. A synth with a
 track control, a Shift row, hidden pages, a track stage, its own audio on screen, the device
 identity or voices in the stock heap is refused (`tooling/loadable.py` `disqualified`);
-shared state is a request block.
+shared state is a request block. What building it taught, with device measurements, is in
+[loadable-findings.md](loadable-findings.md).
 
 ```sh
 python sdk.py build --machine <fm2op> --machine <sift> --machine <karplus> --loadable sift --loadable karplus \
