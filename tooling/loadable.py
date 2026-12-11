@@ -96,8 +96,10 @@ INDEX_BYTES = 4096  # the device reads at most this much of the index
 ID = re.compile(r'[a-z][a-z0-9_]{0,14}')
 LINE = 32  # cache line: every part starts on one
 SLACK = 64  # per object: section alignment the link may add
+# The area ends 16 KiB below the module region's end: the room a core-file build's boot stub takes
+# (open-xy#36, tooling/core_file.py STUB_BYTES), so one module serves both kinds of image.
 AREA_SYMBOLS = ('--defsym=sdk_loadable_area_start=__extensions_module_end',
-                '--defsym=sdk_loadable_area_end=__extensions_reserved_end')
+                '--defsym=sdk_loadable_area_end=__extensions_reserved_end-0x4000')
 MAX_FIXUPS = 16384
 MAX_ALIGN = 4096
 DELTA = 0x12340  # the second link's distance: changes both halves of every address

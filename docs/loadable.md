@@ -252,3 +252,28 @@ written back and invalidated in the instruction cache (`sdk_loader_sync`). Each 
 `extensions t= event= stock-load= role=`, the bytes each site now holds and `ext <id>
 applied= already= us=`, or `refused reason=` (the loader reasons above, and 13 a site outside
 DDR or in the reservation, 22 a site holding neither its stock nor its new bytes).
+
+## The core from a file (feasibility)
+
+`python -m tooling.core_file --build <build> --stock-os <os.ldr> --out <dir>` splits a build into an image
+that holds only a boot stub and a kind-7 file `<root>/open-xy/core.xymod` that holds the rest
+([open-xy#36](https://github.com/trappar/open-xy/issues/36)). The module and every edit are byte for byte the
+build's; the loadable area ends 16 KiB below the relocated tables in every build, the room the stub takes.
+
+- **The image** keeps the edits that act before a file can be read, or are data: the heap reservation (2), the
+  GUI log sink (1) and the MTP allowlist texts (3). The L1 hook (`11a04260`, LFO engine destinations) stays too,
+  since core stores cannot write L1 instruction memory, but enters the stub's trampoline, which goes to the
+  core's handler once the core set its slot, else to the stock call it replaced. Two more calls enter the stub
+  (`core_stub.cpp`, linked on its own, 2.5 KB): the audio role's at its "init command handler" timing call
+  (`8c0b9f10`, right after its file system starts), the GUI role's right after its file system starts
+  (`8c0b8480`). A build with `fast_memory` moves, or with an L1 edit that has no trampoline, is refused.
+- **The file**: `IDNT`, a critical `CORE` 1.0 (the stub interface, 1; the image's address and bytes; the
+  trampolines' slots; the module image) and a critical `PTCH` 1.0 (every other edit, as above).
+- **At boot**, each role reads the file into the 1 MiB below the stub, checks it (size, CRC, standard, device,
+  stock OS, kind, stub interface, the image inside the reservation below that room, the slots inside the image,
+  every edit site in DDR outside the reservation and away from the stub's own sites, holding its stock bytes or
+  the new ones), copies the image into place and syncs it, then with interrupts off writes the edits and the
+  slots, and zeroes the 1 MiB. A missing or refused file changes nothing, and the OS starts as stock. Each role
+  writes one line, `<root>/open-xy/core-audio.log` or `core-gui.log`: `core <role> reason=` (0 loaded, 1 no
+  file, then the loader reasons above, 6 another stub interface), the file's and image's bytes, where, the
+  edits, and each stage's cycles (`read- check- place- apply-cycles`, hexadecimal, 400 MHz).

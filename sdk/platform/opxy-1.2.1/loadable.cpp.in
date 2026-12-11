@@ -58,8 +58,8 @@ int sdk_loader_installed(const void* name) __asm__("sdk_loader_installed");
 u32 sdk_voice_ticks() __asm__("sdk_voice_ticks");
 u32 sdk_screen_activation(u32 page, u32 track) __asm__("sdk_screen_activation");
 void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) __asm__("sdk_loader_engine");
-// The loadable area: the rest of the module region, from the module's end to the relocated
-// stock tables (both linkers define the bounds).
+// The loadable area: the rest of the module region, from the module's end to 16 KiB below the
+// relocated stock tables, which a core-file build's boot stub takes (both linkers define the bounds).
 extern unsigned char sdk_loadable_area_start[] __asm__("sdk_loadable_area_start");
 extern unsigned char sdk_loadable_area_end[] __asm__("sdk_loadable_area_end");
 // The module reservation (linker/opxy-1.2.1.ld): a run-time patch never reaches into it.
