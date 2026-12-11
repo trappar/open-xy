@@ -51,8 +51,8 @@ struct Slot { @SLOT_VOICE@opxy::u32 owner, since, next; opxy::u16 born;@IDLE_SLO
 // serves a note that ended just before another starts.
 const opxy::u32 kStockVoices = 27;
 const opxy::u32 kVoices = (@CAPACITY@ < kStockVoices ? @CAPACITY@ : kStockVoices) + 1;
-static Slot voices[kVoices];
-@VOICE_ARENA@static Shared shared;
+static Slot voices[kVoices]@VOICES_SECTION@;
+@VOICE_ARENA@static Shared shared@SHARED_SECTION@;
 @AUDIO_STORAGE@static_assert(sizeof(Voice) == @VOICE_BYTES@, "Declared voice size differs from the compiled type");
 static_assert(alignof(Voice) == @VOICE_ALIGNMENT@, "Declared voice alignment differs from the compiled type");
 static_assert(alignof(Voice) >= 4 && sizeof(Voice) % 4 == 0, "A voice is cleared in whole words");
