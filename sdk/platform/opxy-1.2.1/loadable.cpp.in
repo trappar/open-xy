@@ -62,6 +62,10 @@ void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more)
 // stock tables (both linkers define the bounds).
 extern unsigned char sdk_loadable_area_start[] __asm__("sdk_loadable_area_start");
 extern unsigned char sdk_loadable_area_end[] __asm__("sdk_loadable_area_end");
+// The module reservation (linker/opxy-1.2.1.ld): a run-time patch never reaches into it.
+extern unsigned char __extensions_reserved_start[] __asm__("__extensions_reserved_start");
+extern unsigned char __stock_screen_slots[] __asm__("__stock_screen_slots");
+u32 stock_gui_role() __asm__("stock_gui_role");
 @DECLARATIONS@
 }
 
@@ -1989,12 +1993,174 @@ int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) 
 }
 }
 
+// ---- Run-time stock patches (feasibility, open-xy#36; tooling/runtime_patch.py) ----
+// <folder>/extensions.txt lists `<id> on|off`; each on line's <id>.xymod is a kind-6 file
+// whose critical PTCH section holds the edits: a count, then per edit its address, length
+// (u16), flags (u16, 0), the stock bytes, the new bytes, padded to 4. Each processor has its
+// own memory and runs the same image, so each role patches its own copy, at its first
+// loader event that can read the file. All of a file's sites are checked first (in DDR,
+// outside the module reservation; each holding its stock bytes, or the new bytes already);
+// then, with interrupts off (one core per processor, so nothing on it can run the sites
+// meanwhile), the new bytes are written and each touched line written back from the data
+// cache (FLUSH) and invalidated in the instruction cache (IFLUSH), SSYNC, CSYNC: the next
+// fetch reads the new code. A file with any site that differs changes nothing.
+const char kExtensions[] = "@FOLDER@/extensions.txt";
+const u32 kKindExtension = 6, kPatchBytes = 4096, kDdr = 0x80000000u, kDdrEnd = 0x90000000u;
+// Stock's smoothed audio load (84c69918, the engine object + 0x21c; Data moves): 0 until audio blocks run.
+const u32 kLoadOffset = 0x21c;
+u32 reserved_start() { return value(reinterpret_cast<const char*>(__extensions_reserved_start)); }
+u32 reserved_end() { return value(reinterpret_cast<const char*>(__stock_screen_slots)) + 256 * 4; }
+unsigned char patch_file[kPatchBytes] __attribute__((aligned(4)));
+bool patches_tried;
+u32 patch_reason(const unsigned char* f, u32 n, const char* id, const unsigned char*& edits, u32& count) {
+    if (n < 64 || !same(f, "XYMD")) return 2;
+    if (get32(f + 8) != n) return 3;
+    const u32 crc = get32(f + 12);
+    unsigned char* field = patch_file + 12;
+    for (u32 i = 0; i < 4; ++i) field[i] = 0;
+    const u32 actual = crc32(0, f, n);
+    for (u32 i = 0; i < 4; ++i) field[i] = static_cast<unsigned char>(crc >> (8 * i));
+    if (actual != crc) return 4;
+    if (get16(f + 4) != 3) return 5;
+    if (!same(f + 20, "OPXY")) return 8;
+    if (get32(f + 24) != kStockOs) return 9;
+    if (get32(f + 28) != kKindExtension) return 10;
+    for (u32 i = 0; i < 16; ++i) {
+        if (f[32 + i] != static_cast<unsigned char>(id[i])) return 11;
+        if (!id[i]) break;
+    }
+    const u32 sections = get32(f + 56), table = get32(f + 60);
+    if (table > n || sections > (n - table) / 16) return 12;
+    edits = nullptr;
+    for (u32 k = 0; k < sections; ++k) {
+        const unsigned char* row = f + table + 16 * k;
+        const u32 at = get32(row + 4), bytes = get32(row + 8), word = get32(row + 12);
+        if (at > n || bytes > n - at) return 12;
+        if (same(row, "PTCH")) {
+            if ((word >> 8 & 255) != 1 || bytes < 4) return 12;
+            edits = f + at;
+            count = get32(edits);
+            edits += 4;
+            const unsigned char* p = edits;
+            for (u32 e = 0; e < count; ++e) {
+                if (p + 8 > f + at + bytes) return 12;
+                const u32 address = get32(p), length = get16(p + 4);
+                if (!length || length > 64 || p + align_up(8 + 2 * length, 4) > f + at + bytes) return 12;
+                // DDR only (L1 instruction memory takes no data stores), never the module reservation.
+                if (address < kDdr || address > kDdrEnd - length) return 13;
+                if (address + length > reserved_start() && address < reserved_end()) return 13;
+                p += align_up(8 + 2 * length, 4);
+            }
+        } else if (word >> 16 & 1 && !same(row, "IDNT")) {
+            return 21;
+        }
+    }
+    return edits ? 0 : 12;
+}
+// One file: 0 applied (or already), else the reason; `applied` and `already` count edits.
+u32 patch_one(const char* id, u32& applied, u32& already, u32& cycles) {
+    Slot named = {};
+    for (u32 i = 0; i < 16; ++i) named.id[i] = id[i];
+    Path path;
+    path_of(named, path);
+    File* file = file_open(path, "rb");
+    if (!file) return 1;
+    const u32 got = file_read(patch_file, 1, kPatchBytes, file);
+    file_close(file);
+    const unsigned char* edits = nullptr;
+    u32 count = 0;
+    if (got >= kPatchBytes) return 3;
+    if (const u32 reason = patch_reason(patch_file, got, id, edits, count)) return reason;
+    applied = already = 0;
+    const unsigned char* p = edits;
+    for (u32 e = 0; e < count; ++e, p += align_up(8 + 2 * get16(p + 4), 4)) {
+        const u32 length = get16(p + 4);
+        const unsigned char* site = at_address(get32(p));
+        bool stock = true, done = true;
+        for (u32 i = 0; i < length; ++i) {
+            stock = stock && site[i] == p[8 + i];
+            done = done && site[i] == p[8 + length + i];
+        }
+        if (!stock && !done) return 22;
+        already += done;
+    }
+    u32 mask;
+    const u32 start = sdk_loader_cycles();
+    asm volatile("CLI %0;" : "=d"(mask) : : "memory");
+    p = edits;
+    for (u32 e = 0; e < count; ++e, p += align_up(8 + 2 * get16(p + 4), 4)) {
+        const u32 address = get32(p), length = get16(p + 4);
+        unsigned char* site = at_address(address);
+        for (u32 i = 0; i < length; ++i) site[i] = p[8 + length + i];
+        sdk_loader_sync(address, address + length);
+    }
+    asm volatile("STI %0;" : : "d"(mask) : "memory");
+    cycles = sdk_loader_cycles() - start;
+    applied = count - already;
+    // Read back through the data side, after the write-back.
+    p = edits;
+    for (u32 e = 0; e < count; ++e, p += align_up(8 + 2 * get16(p + 4), 4)) {
+        const u32 address = get32(p), length = get16(p + 4);
+        u32 at = put(hex(0, "  edit ", address), " now=");
+        for (u32 i = 0; i < length && at + 3 < sizeof line; ++i) {
+            line[at++] = "0123456789abcdef"[at_address(address)[i] >> 4];
+            line[at++] = "0123456789abcdef"[at_address(address)[i] & 15];
+        }
+        emit(at);
+    }
+    return 0;
+}
+// Once per role: the audio role at its synth initializer, the GUI role at its first file
+// read the loader already makes (stock's preset scan, else the screen initializer).
+void apply_patches(u32 kind) {
+    if (patches_tried) return;
+    patches_tried = true;
+    start_log();
+    const u32 load = *reinterpret_cast<volatile u32*>(stock_audio_engine + kLoadOffset);
+    const u32 ticks = sdk_voice_ticks();
+    File* file = file_open(kExtensions, "rb");
+    u32 at = put(put(put(0, "extensions t=", ticks), " event="), kKinds[kind]);
+    at = put(hex(at, " stock-load=", load), stock_gui_role() ? " role=gui" : " role=audio");
+    if (!file) return emit(put(at, " index=none"));
+    unsigned char text[256];
+    const u32 n = file_read(text, 1, sizeof text - 1, file);
+    file_close(file);
+    emit(put(at, " index-bytes=", n));
+    for (u32 i = 0; i < n;) {
+        while (i < n && (blank(text[i]) || text[i] == '\n' || text[i] == '\r')) ++i;
+        char id[16] = {};
+        u32 length = 0;
+        while (i < n && !blank(text[i]) && text[i] != '\n' && text[i] != '\r') {
+            if (length < 15) id[length] = static_cast<char>(text[i]);
+            ++length;
+            ++i;
+        }
+        while (i < n && blank(text[i])) ++i;
+        u32 word = 0;
+        while (i < n && !blank(text[i]) && text[i] != '\n' && text[i] != '\r') word = word << 8 | text[i++];
+        const bool on = word == ('o' << 8 | 'n');
+        while (i < n && text[i] != '\n') ++i;
+        if (!length) continue;
+        if (length > 15) {
+            emit(put(0, "ext malformed"));
+            continue;
+        }
+        u32 applied = 0, already = 0, cycles = 0;
+        const u32 reason = on ? patch_one(id, applied, already, cycles) : 0;
+        at = put(put(put(0, "ext "), id), on ? "" : " off");
+        if (on) at = reason ? put(at, " refused reason=", reason)
+                            : put(put(put(at, " applied=", applied), " already=", already), " us=", cycles / 400);
+        emit(at);
+    }
+}
+
 // Every role's first event fills the searched tables; the audio role's synth initializer
 // (after the built-in engines, never the audio path) registers every enabled file once
 // (placing none) and writes its log; the GUI role's screen initializer registers every
 // enabled file.
 void sdk_loader_event(u32 kind) {
     if (kind == kSynthAudio) audio_role = true;
+    if (kind == kSynthAudio || (kind == kScreens && !audio_role)) apply_patches(kind);
     tables_start();
     record(kind);
     if (kind == kScreens && !audio_role) {
@@ -2036,6 +2202,7 @@ int sdk_loader_owned(u32 page) {
 // here if the scan comes first), never from registration; otherwise every loaded machine's
 // factory presets would be hidden, and with them its folder in the instrument browser.
 int sdk_loader_installed(const void* name) {
+    if (!audio_role) apply_patches(kPresets);
     if (!index_read) {
         start_log();
         read_index();

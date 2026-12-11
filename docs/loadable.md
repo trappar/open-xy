@@ -234,3 +234,20 @@ audio reason= factory= renders= starts= peak-bits=`; the counts saturate, and th
 the output's over a slot's first 8 renders and one in 64 after, which keeps a loaded voice's
 render as cheap as a built-in one's). Both logs are kept in RAM (at most
 16 KiB, then `full`) and rewritten whole.
+
+## Stock patches from a file (feasibility)
+
+A kind-6 file `<folder>/<id>.xymod` carries a stock patch instead of a machine: `IDNT` and a
+critical `PTCH` 1.0 (a count, then per edit its address, length (16-bit), flags (16-bit, 0),
+the stock bytes and the new bytes, padded to 4). `<folder>/extensions.txt` lists `<id> on|off`.
+`python -m tooling.runtime_patch --service <capability> [--set <value>] --out <dir>` writes the
+file and the index from the profile's audited edits of one capability.
+
+Each role applies every `on` file once, the audio role at its synth initializer, the GUI role at
+its first file read (stock's preset scan): the header, CRC, stock OS, kind and ID checked; every
+site in DDR and outside the module reservation, holding its stock bytes or already the new
+ones, or the file changes nothing; then, with interrupts off, the bytes written and each line
+written back and invalidated in the instruction cache (`sdk_loader_sync`). Each log gets
+`extensions t= event= stock-load= role=`, the bytes each site now holds and `ext <id>
+applied= already= us=`, or `refused reason=` (the loader reasons above, and 13 a site outside
+DDR or in the reservation, 22 a site holding neither its stock nor its new bytes).
