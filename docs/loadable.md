@@ -114,7 +114,8 @@ The audio role places a machine only when a track uses it ([xy-forever#69](https
 track-engine setter (`8d5b1324` for message `0xa0`, `8d57c87a` before an offline render; profile
 service `loadable`) go through `sdk_loader_engine`, which calls stock, records the change and
 posts one job per burst to stock's `bg_worker` (`8d4dd728`), below every message task and the
-audio thread. A project load sends every track; an engine change, that track. The job reads A's
+audio thread. A project load sends every track. An engine change reaches the audio role only with the
+next note on that track, and only as the net change (changing away and back sends nothing). The job reads A's
 engine table (`11b01d48`, tracks 0-7) and, track by track, loads each slot a track names that is
 not resident (one that failed, again only for 17):
 
