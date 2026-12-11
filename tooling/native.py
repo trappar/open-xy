@@ -711,7 +711,9 @@ def plan(machines, profile=None):
     """
     units = []
     for m in machines:
-        if loadable.loaded(m):  # its audio part, then its GUI part (display); the base holds nothing of it
+        if loadable.loaded(m) and m.kind == 'effect':  # its audio part only: it shows on stock's FX page
+            steps = ('fx_object',)
+        elif loadable.loaded(m):  # its audio part, then its GUI part (display); the base holds nothing of it
             steps = ('voice', *('source:' + s for s in m.sources), 'display')
         elif m.kind in ('synth', 'drum'):
             steps = ('voice', *('source:' + s for s in m.sources), 'display', 'screen', 'registration',
@@ -1481,8 +1483,8 @@ def adapter_source(folder, m, step, sweep, services, memory=voice_heap.STANDARD)
                                             memory=memory),
             'display': display_unit,
             'screen': lambda: generate_screen(folder, m),
-            'fx_object': lambda: generate_fx_object(folder, m, benchmark=True, idle='idle' in services,
-                                                    l2_data=l2_loader.DATA_SERVICE in services),
+            'fx_object': lambda: generate_fx_object(folder, m, benchmark=not loaded, idle='idle' in services and not loaded,
+                                                    l2_data=l2_loader.DATA_SERVICE in services and not loaded),
             'registration': lambda: generate_registration(folder, m, memory),
             'control': lambda: generate_control(folder, m),
             'sample_voice': lambda: generate_sample_voice(folder, m, benchmark=True),
@@ -1678,8 +1680,9 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
             data, image, summary = loadable.link_body(directory, tools, execute, m, objects, address, rooms[m.id], exports,
                                                       gui_objects, gui_rooms.get(m.id, 0))
             # The index numbers it by the layout (the manager's rule; docs/loadable-standard.md section 5).
-            summary.update(engine=m.identity['engine'], page=m.identity['page'])
-            index.append((m.id, summary['engine'], summary['page'], True))
+            effect = m.kind == 'effect'
+            summary.update(engine=m.identity['effect' if effect else 'engine'], page=m.identity['page'])
+            index.append((m.id, summary['engine'], summary['page'], True, *(('effect',) if effect else ())))
             # Its audio entry's stack, within the body (calls into the base's runtime are leaves).
             elf = directory / f'{m.id}.loadable.{address:x}.elf'
             summary['audio_stack_bytes'] = audio_stack_bounds(

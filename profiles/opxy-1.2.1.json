@@ -5603,6 +5603,17 @@
       "symbol": "sdk_loader_engine",
       "call": true,
       "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "GUI role: an entry of content/op1_factory.json's fx_types added to the effect list (8d4e08c4, list 08038028), through 8d5bd928",
+      "address": "0x8d4e0a2c",
+      "file_offset": "0x117c88",
+      "length": 4,
+      "before": "06e37ee7",
+      "symbol": "sdk_loader_fx_list",
+      "call": true,
+      "service": "loadable"
     }
   ],
   "compiler": "bfin-elf-gcc 8.0.0 (deanm1278/blackfin-plus-gnu e4408a1) + toolchain/gcc patches",

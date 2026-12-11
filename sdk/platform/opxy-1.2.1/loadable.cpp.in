@@ -58,6 +58,7 @@ int sdk_loader_installed(const void* name) __asm__("sdk_loader_installed");
 u32 sdk_voice_ticks() __asm__("sdk_voice_ticks");
 u32 sdk_screen_activation(u32 page, u32 track) __asm__("sdk_screen_activation");
 void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) __asm__("sdk_loader_engine");
+u32 sdk_loader_fx_list(void* list, const void* name, u32 id) __asm__("sdk_loader_fx_list");
 // The loadable area: the rest of the module region, from the module's end to 16 KiB below the
 // relocated stock tables, which a core-file build's boot stub takes (both linkers define the bounds).
 extern unsigned char sdk_loadable_area_start[] __asm__("sdk_loadable_area_start");
@@ -142,6 +143,7 @@ struct Slot {
     Record record;                 // built from the file and the index
     char id[16], name[16];
     u32 engine, page, line, reason, registered, imports, fixups, off, bytes;  // bytes: the file's
+    u32 effect;                    // a send effect (index token `effect`): engine is its effect number
     u32 at, end;                   // the placement while resident (GUI role: the descriptor's and part's)
     Factory factory;               // the part's entry 0 while resident (audio role)
     u32 generation;                // counts releases: an object of an older placement is never called
@@ -339,6 +341,112 @@ template <u32 K> void* slot_factory(u32 index) { return factory_of(K, index); }
 const Factory kFactories[] = {OXL_EIGHT(0), OXL_EIGHT(8), OXL_EIGHT(16), OXL_EIGHT(24)};
 static_assert(sizeof kFactories / sizeof kFactories[0] == kSlots, "One factory per slot");
 
+// ---- Loaded send effects (feasibility, open-xy#36) ----
+// Stock builds an effect in place, in the mixer's 480-byte slot of its track (the sends are 14
+// and 15), with the effect record's factory, and calls the object through its first word, the
+// method table (fx_object.cpp.in): +0x10 process(left, right, words) once a block, +0x14
+// init(slot) after construction and on an engine reset, +0x1c the dry level. No destructor ever
+// runs. So the runtime's factory builds the part's object (its state at +4, as when built in)
+// and then puts its own method table in the first word, keeping the part's beside the object's
+// address here: each method calls the part's only while the slot's placement is still the one
+// the object was built in (the generation), and acts as an absent effect otherwise (silent: no
+// output and no dry). An object built before its part was placed is built again, in place, at
+// its next call once the part is there, then given its last init: so the first block after the
+// load plays it.
+typedef void* (*FxFactory)(void*);
+typedef void (*FxInit)(void*, u32);
+typedef void (*FxProcess)(void*, opxy::i32*, opxy::i32*, const opxy::i32*);
+typedef opxy::i32 (*FxDry)(void*, const opxy::i32*);
+struct FxTarget { void* object; const void* const* vtable; u32 slot, generation, track; };
+const u32 kFxObjects = 16;  // stock's mixer slots: an object only ever lives in one of them
+FxTarget fx_targets[kFxObjects];
+extern const void* const fx_proxy_vtable[8];
+FxTarget* fx_target(void* object) {
+    for (u32 i = 0; i < kFxObjects; ++i)
+        if (fx_targets[i].object == object) return &fx_targets[i];
+    return nullptr;
+}
+// The part's method table for this object, (re)building it when its slot is placed and the
+// object was built in another placement (or none); null while the slot is not placed.
+const void* const* fx_live(void* self) {
+    FxTarget* t = fx_target(self);
+    if (!t || t->slot >= kSlots) return nullptr;
+    Slot& s = slots[t->slot];
+    if (t->vtable && t->generation == s.generation) return t->vtable;
+    const FxFactory factory = reinterpret_cast<FxFactory>(s.factory);
+    if (!factory) return nullptr;
+    t->vtable = nullptr;
+    factory(self);
+    const void* const* own = methods(self);
+    *static_cast<const void**>(self) = fx_proxy_vtable;
+    t->generation = s.generation;
+    t->vtable = own;
+    if (t->track != 255) function<FxInit>(own[5])(self, t->track);
+    return own;
+}
+void* fx_self(void* self) { return self; }
+int fx_zero() { return 0; }
+void fx_noop() {}
+void fx_init(void* self, u32 track) {
+    if (FxTarget* t = fx_target(self)) t->track = track;
+    if (const void* const* own = fx_live(self)) function<FxInit>(own[5])(self, track);
+}
+void fx_process(void* self, opxy::i32* left, opxy::i32* right, const opxy::i32* words) {
+    const void* const* own = fx_live(self);
+    if (!own) {
+        for (u32 n = 0; n < opxy::block_frames; ++n) left[n] = right[n] = 0;
+        return;
+    }
+    function<FxProcess>(own[4])(self, left, right, words);
+    const FxTarget* t = fx_target(self);
+    Slot& s = slots[t->slot];
+    const u32 renders = ++s.counts.render;
+    if (renders > kTracked && renders % kSampled) return;
+    s.used = sdk_voice_ticks();
+    u32 peak = s.counts.peak;
+    for (u32 n = 0; n < opxy::block_frames; ++n) {
+        const u32 a = left[n] < 0 ? 0u - static_cast<u32>(left[n]) : static_cast<u32>(left[n]);
+        if (a > peak) peak = a;
+    }
+    s.counts.peak = peak;
+    audio_publish(t->slot);
+}
+opxy::i32 fx_dry(void* self, const opxy::i32* words) {
+    const void* const* own = fx_live(self);
+    return own ? function<FxDry>(own[7])(self, words) : 0;  // absent: the send returns nothing
+}
+const void* const fx_proxy_vtable[8] = {
+    reinterpret_cast<const void*>(&fx_self), reinterpret_cast<const void*>(&fx_self),
+    reinterpret_cast<const void*>(&fx_noop), reinterpret_cast<const void*>(&fx_zero),
+    reinterpret_cast<const void*>(&fx_process), reinterpret_cast<const void*>(&fx_init),
+    reinterpret_cast<const void*>(&fx_zero), reinterpret_cast<const void*>(&fx_dry)
+};
+// A slot's effect factory (audio role): the object, aimed at the slot, built by the part when it
+// is placed (fx_live), else left as the runtime's absent effect until it is.
+void* fx_factory_of(u32 k, void* storage) {
+    if (!storage) return nullptr;
+    Slot& s = slots[k];
+    ++s.counts.factory;
+    audio_publish(k);
+    FxTarget* t = fx_target(storage);
+    for (u32 i = 0; !t && i < kFxObjects; ++i)
+        if (!fx_targets[i].object) t = &fx_targets[i];
+    *static_cast<const void**>(storage) = fx_proxy_vtable;
+    if (!t) return storage;  // never: stock has 16 slots
+    t->vtable = nullptr;
+    opxy::platform::barrier();
+    t->object = storage;
+    t->slot = k;
+    t->track = 255;
+    fx_live(storage);
+    return storage;
+}
+template <u32 K> void* slot_fx_factory(void* storage) { return fx_factory_of(K, storage); }
+#define OXL_FX_EIGHT(n) &slot_fx_factory<n>, &slot_fx_factory<n + 1>, &slot_fx_factory<n + 2>, &slot_fx_factory<n + 3>, \
+    &slot_fx_factory<n + 4>, &slot_fx_factory<n + 5>, &slot_fx_factory<n + 6>, &slot_fx_factory<n + 7>
+const FxFactory kFxFactories[] = {OXL_FX_EIGHT(0), OXL_FX_EIGHT(8), OXL_FX_EIGHT(16), OXL_FX_EIGHT(24)};
+static_assert(sizeof kFxFactories / sizeof kFxFactories[0] == kSlots, "One effect factory per slot");
+
 // The logs, each kept whole in RAM (at most kText bytes) and rewritten whole (stock's
 // "ab" does not append).
 const char kFolder[] = "@FOLDER@";
@@ -514,6 +622,10 @@ void index_line(const unsigned char* p, u32 n, u32 number_of_line, char (*seen)[
         i = j;
     }
     u32 engine = 0, page = 0;
+    // An optional fifth token `effect` (feasibility, open-xy#36): the line's number is an effect's.
+    const bool effect = count == 5 && length[4] == 6 && token[4][0] == 'e' && token[4][1] == 'f' && token[4][2] == 'f' &&
+                        token[4][3] == 'e' && token[4][4] == 'c' && token[4][5] == 't';
+    if (effect) count = 4;
     bool ok = count == 4 && length[0] <= 15 && token[0][0] >= 'a' && token[0][0] <= 'z' &&
               number(token[1], length[1], engine) && number(token[2], length[2], page) &&
               ((length[3] == 2 && token[3][0] == 'o' && token[3][1] == 'n') ||
@@ -538,6 +650,7 @@ void index_line(const unsigned char* p, u32 n, u32 number_of_line, char (*seen)[
     // project using it keeps that track's machine (and its companion row) and says why.
     Slot& s = slots[slot_count++];
     s.off = length[3] == 3;
+    s.effect = effect;
     for (u32 i = 0; i < 16; ++i) s.id[i] = s.name[i] = id[i];
     s.engine = engine;
     s.page = page;
@@ -838,7 +951,7 @@ u32 place(const Slot& s, File* file, Placed& o) {
     if (!same(f + 20, "OPXY")) return 8;
     const u32 stock_os = get32(f + 24);
     if (stock_os && stock_os != kStockOs) return 9;
-    if (get32(f + 28) != 1) return 10;
+    if (get32(f + 28) != (s.effect ? 2u : 1u)) return 10;  // kind: a synth 1, a send effect 2
     for (u32 i = 0; i < 16; ++i)
         if (f[32 + i] != static_cast<unsigned char>(s.id[i])) return 11;
     const u32 count = get32(f + 56), table = get32(f + 60);
@@ -1028,9 +1141,13 @@ const unsigned char* parameter(u32 k, u32 i) {
     return d && i < get32(d + 16) ? d + get32(d + 20) + get32(d + 24) * i : nullptr;
 }
 int ready_of(u32 k) {
+    if (k < slot_count && slots[k].effect) return sdk_effect_ready(&slots[k].record, nullptr);  // stock's FX page
     return k < slot_count ? sdk_engine_ready(&slots[k].record, audio_role ? nullptr : &screens[k]) : 0;
 }
-int record_ready_of(u32 k) { return k < slot_count ? sdk_engine_ready(&slots[k].record, nullptr) : 0; }
+int record_ready_of(u32 k) {
+    if (k < slot_count && slots[k].effect) return sdk_effect_ready(&slots[k].record, nullptr);
+    return k < slot_count ? sdk_engine_ready(&slots[k].record, nullptr) : 0;
+}
 const char* name_of(u32 k, u32 i) {
     if (audio_role) return k < kSlots && i < 8 ? labels[k][i] : "";
     const unsigned char* r = parameter(k, i);
@@ -1071,11 +1188,11 @@ void add_rows(u32 k, const Placed& o, bool registered) {
         CompanionMachine& m = runtime_companions[companion_count++];
         m.number = engine;
         m.page = reinterpret_cast<const char*>(static_cast<Address>(s.page));
-        m.effect = false;
+        m.effect = s.effect != 0;
         opxy::platform::barrier();
         m.id = s.id;
     }
-    if (o.parameters && sdk_lfo_machine_count < kRows) {
+    if (o.parameters && !s.effect && sdk_lfo_machine_count < kRows) {
         LfoMachine& l = runtime_lfo[sdk_lfo_machine_count];
         l.id = engine;
         l.ready = kRecordReady[k];
@@ -1090,6 +1207,7 @@ void add_rows(u32 k, const Placed& o, bool registered) {
     c.id = engine;
     c.ready = kReady[k];
     c.format = kFormats[k];
+    c.effect = s.effect != 0;
     const unsigned char* d = descs[k];
     if (d) {
         c.page = (get32(d + 8) & 8) != 0;
@@ -1199,7 +1317,7 @@ void register_slot(u32 k) {
         reason = 1;  // no file
     }
     const u32 ticks = sdk_voice_ticks() - started;
-    s.record.factory = reinterpret_cast<const char*>(kFactories[k]);
+    s.record.factory = s.effect ? reinterpret_cast<const char*>(kFxFactories[k]) : reinterpret_cast<const char*>(kFactories[k]);
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
@@ -1215,13 +1333,13 @@ void register_slot(u32 k) {
         s.bytes = file_bytes;
         s.plan = o.plan;
     }
-    const int result = sdk_register_engine(&s.record);
+    const int result = s.effect ? sdk_register_effect(&s.record) : sdk_register_engine(&s.record);
     s.registered = static_cast<u32>(result);
     if (!reason && result < 1) reason = 18;  // the registrar refused the numbers or the name
     s.reason = reason;
     add_rows(k, o, result >= 1);
     u32 at = put(put(put(put(0, "slot ", k), " "), s.id), " line=", s.line);
-    at = put(put(at, " engine=", s.engine), " page=", s.page);
+    at = put(put(at, s.effect ? " effect=" : " engine=", s.engine), " page=", s.page);
     if (!reason) {
         at = put(put(put(put(at, " ready ms=", ticks * 328 / 1000), " name="), s.name), " need=", s.plan.bytes);
         at = put(put(put(at, " align=", s.plan.align), " file=", s.bytes), " fixups=", s.fixups);
@@ -1318,6 +1436,16 @@ const u32 kSites[2] = {0x8d5b1328, 0x8d57c87e};  // return addresses of the hook
 u32 engine_at(u32 track) {
     return track < 8 ? reinterpret_cast<const volatile u32*>(static_cast<Address>(kEngines))[track] : 255;
 }
+// A send's effects (tracks 14, 15): the one its setter asked for (84042700, which the audio loop
+// builds once the old one faded out) and the current one (8404cb38), which stock still calls
+// while it fades. A slot either names is in use.
+const u32 kRequestedFx = 0x84042700, kCurrentFx = 0x8404cb38;
+u32 fx_at(u32 base, u32 track) { return reinterpret_cast<const volatile u32*>(static_cast<Address>(base))[track]; }
+bool sends_name(u32 number) {
+    for (u32 track = 14; track < 16; ++track)
+        if (fx_at(kRequestedFx, track) == number || fx_at(kCurrentFx, track) == number) return true;
+    return false;
+}
 u32 stack_pointer() {
     u32 sp;
     asm volatile("%0 = SP;" : "=d"(sp));
@@ -1338,7 +1466,7 @@ u32 pinned;  // preloaded slots (kPreload), never released
 void show_changes() {
     for (const u32 made = changes_made; changes_shown != made; ++changes_shown) {
         const Change& c = changes[changes_shown % kChanges];
-        if (c.track >= 8) continue;
+        if (c.track >= 8 && c.track != 14 && c.track != 15) continue;
         u32 at = put(put(put(put(0, "c t=", c.ticks), " tr=", c.track), " "), c.before);
         at = put(put(put(at, ">", c.after), " n=", c.number), " x=", c.extra);
         emit(put(hex(at, " sp=", c.sp), " at=", c.site));
@@ -1351,7 +1479,9 @@ u32 named_slots() {
     u32 named = 0;
     for (u32 track = 0; track < 8; ++track)
         for (u32 k = 0, e = engine_at(track); k < slot_count; ++k)
-            if (slots[k].engine == e) named |= 1u << k;
+            if (!slots[k].effect && slots[k].engine == e) named |= 1u << k;
+    for (u32 k = 0; k < slot_count; ++k)
+        if (slots[k].effect && sends_name(slots[k].engine)) named |= 1u << k;
     return named;
 }
 bool resident(u32 k) { return slots[k].factory != nullptr; }
@@ -1454,18 +1584,19 @@ void residency_job(u32) {
     show_changes();
     at = put(0, "engines");
     for (u32 track = 0; track < 8; ++track) at = put(put(at, " "), engine_at(track));
+    for (u32 track = 14; track < 16; ++track)
+        at = put(put(put(at, track == 14 ? " | fx " : " "), fx_at(kRequestedFx, track)), "/", fx_at(kCurrentFx, track));
     emit(at);
     const u32 named = named_slots();
     for (u32 k = 0; k < slot_count; ++k)
         if (named >> k & 1) slots[k].used = t;
     if (kPreload && jobs == 1) preload();
-    for (u32 track = 0; track < 8; ++track)
-        for (u32 k = 0, e = engine_at(track); k < slot_count; ++k) {
-            const Slot& s = slots[k];
-            if (s.engine == e && static_cast<int>(s.registered) >= 1 && s.plan.bytes && !resident(k) &&
-                (!s.reason || s.reason == 17))
-                load(k, named | named_slots() | pinned);
-        }
+    for (u32 k = 0; k < slot_count; ++k) {
+        const Slot& s = slots[k];
+        if ((named >> k & 1) && static_cast<int>(s.registered) >= 1 && s.plan.bytes && !resident(k) &&
+            (!s.reason || s.reason == 17))
+            load(k, named | named_slots() | pinned);
+    }
     u32 loaded = 0;
     for (u32 k = 0; k < slot_count; ++k) loaded |= static_cast<u32>(resident(k)) << k;
     emit(put_free(hex(hex(0, "resident=", loaded), " named=", named)));
@@ -1848,7 +1979,8 @@ void gui_slot(u32 k) {
             display_layout(v, o.renderer);
         }
     }
-    s.record.factory = reinterpret_cast<const char*>(kFactories[k]);  // called here only by the benchmark (gui_preload)
+    s.record.factory = s.effect ? reinterpret_cast<const char*>(kFxFactories[k])  // never called on this role
+                                : reinterpret_cast<const char*>(kFactories[k]);  // called here only by the benchmark (gui_preload)
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
@@ -1856,13 +1988,14 @@ void gui_slot(u32 k) {
     s.record.flag = reason ? 0 : o.flag;
     screens[k] = {reinterpret_cast<char*>(&pages[k]), sizeof(Page), static_cast<const char*>(vtable_of(k)), asset_of(k),
                   &construct_page};
-    const int page = sdk_register_screen(&s.record, &screens[k]);
-    const int result = page == 1 ? sdk_register_engine(&s.record) : -6;
+    // A send effect shows on stock's FX page (21): no page of its own, only its effect record.
+    const int page = s.effect ? 1 : sdk_register_screen(&s.record, &screens[k]);
+    const int result = s.effect ? sdk_register_effect(&s.record) : page == 1 ? sdk_register_engine(&s.record) : -6;
     s.registered = static_cast<u32>(result);
     if (!reason && result < 1) reason = 18;
     s.reason = reason;
     add_rows(k, o, result >= 1);
-    u32 at = put(put(put(put(0, "gui slot ", k), " "), s.id), " engine=", s.engine);
+    u32 at = put(put(put(put(0, "gui slot ", k), " "), s.id), s.effect ? " effect=" : " engine=", s.engine);
     at = put(put(at, " page=", s.page), " ms=", ticks * 328 / 1000);
     at = reason ? put(put(at, " failed reason=", reason), " shows=") : put(put(at, " name="), s.name);
     if (reason) at = put(put(put(at, s.id), ": "), kMessages[reason & 31]);
@@ -1881,7 +2014,8 @@ void gui_slot(u32 k) {
 // page and record, from what the first one read.
 void gui_reregister(u32 k) {
     Slot& s = slots[k];
-    if (sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
+    if (s.effect) sdk_register_effect(&s.record);
+    else if (sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
 }
 // Preloading, for the benchmark (stock's diagnostic runs on this role): every enabled slot's
 // audio part, in the index's order, into the room above the GUI's own sections, as the audio
@@ -1985,7 +2119,7 @@ bool presets_noted;
 int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {
     if (k >= slot_count) return 0;
     const Slot& s = slots[k];
-    if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;
+    if (s.off || s.effect || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;
     if (id) *id = s.id;
     if (engine) *engine = s.engine;
     if (factory) *factory = kFactories[k];
@@ -2184,16 +2318,51 @@ void sdk_loader_event(u32 kind) {
 // too, so its page can say why), -1 to refuse it.
 int sdk_loader_catalog(const void* name, u32 id) {
     for (u32 k = 0; k < slot_count; ++k)
-        if (static_cast<int>(slots[k].registered) >= 1 && sdk_name_matches(&slots[k].record, name)) {
+        if (!slots[k].effect && static_cast<int>(slots[k].registered) >= 1 && sdk_name_matches(&slots[k].record, name)) {
             const bool admitted = id == slots[k].engine && ready_of(k) == 1;
             note_catalog(k, id, admitted);
             return admitted ? 1 : -1;
         }
     return 0;
 }
+// The effect list (GUI; feasibility, open-xy#36): stock reads content/op1_factory.json's
+// fx_types into its list (8d4e08c4, list 08038028), each entry's name and number taken from the
+// file as they are, and the send's effect list and the effect setter show and use that list.
+// The hook on its insert (8d4e0a2c, calling 8d5bd928(list, name, number)) keeps an entry whose
+// number is an effect slot's only while the slot can play: registered from a file that checked
+// (or, when the list is read before the GUI role's slots are, an enabled line whose file
+// opens). Every other entry, and the other lists the routine reads, reach stock unchanged.
+const u32 kFxList = 0x08038028, kListInsert = 0x8d5bd928;
+u32 sdk_loader_fx_list(void* list, const void* name, u32 id) {
+    if (static_cast<u32>(reinterpret_cast<Address>(list)) == kFxList) {
+        if (!index_read) {
+            start_log();
+            read_index();
+        }
+        for (u32 k = 0; k < slot_count; ++k) {
+            const Slot& s = slots[k];
+            if (!s.effect || s.engine != id) continue;
+            bool admitted;
+            if (gui_loaded) {
+                admitted = static_cast<int>(s.registered) >= 1 && !s.reason && audio_reason(k) != 1;
+            } else {
+                Path path;
+                path_of(s, path);
+                File* file = s.off ? nullptr : file_open(path, "rb");
+                if (file) file_close(file);
+                admitted = file != nullptr;
+            }
+            u32 at = put(put(put(put(0, "fx-list t=", sdk_voice_ticks()), " slot=", k), " "), s.id);
+            emit(put(put(put(at, " effect=", id), " gui-loaded=", gui_loaded), admitted ? " admitted" : " refused"));
+            if (!admitted) return 0;
+            break;
+        }
+    }
+    return stock<u32(void*, const void*, u32)>(kListInsert)(list, name, id);
+}
 int sdk_loader_owned(u32 page) {
     for (u32 k = 0; k < slot_count; ++k)
-        if (slots[k].page == page && static_cast<int>(slots[k].registered) >= 1) return ready_of(k) == 1;
+        if (!slots[k].effect && slots[k].page == page && static_cast<int>(slots[k].registered) >= 1) return ready_of(k) == 1;
     return 0;
 }
 // The preset check (startup.cpp.in sdk_engine_installed): 1 for the name of every enabled

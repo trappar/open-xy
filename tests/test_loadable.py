@@ -117,7 +117,7 @@ class File(unittest.TestCase):
         cases = {
             2: good[:40], 3: good[:-4], 4: bytes(bad_crc), 5: synthetic_file(standard=4),
             6: synthetic_file(abi=(L.ABI_MAJOR + 1, 0)), 7: synthetic_file(abi=(L.ABI_MAJOR, L.ABI_MINOR + 1)),
-            8: synthetic_file(device=b'OPZZ'), 9: synthetic_file(stock_os=0x00010205), 10: synthetic_file(kind=2),
+            8: synthetic_file(device=b'OPZZ'), 9: synthetic_file(stock_os=0x00010205), 10: synthetic_file(kind=3),
             11: synthetic_file(id='karplus'), 12: synthetic_file(drop=(b'REQS',)),
             13: synthetic_file(synthetic_part() | dict(align=16)),
             14: synthetic_file(synthetic_part([(22, L.WORD, L.BASE_PART, 0, 0)])),
@@ -272,6 +272,14 @@ class Index(unittest.TestCase):
         self.assertEqual(L.parse_index(b'a 1 1 on\n' * 1000), ([], [(0, 'too long')]))
         self.assertEqual(L.write_index([('sift', 255, 84, True), ('old', 40, 90, False)]), b'sift 255 84 on\nold 40 90 off\n')
 
+    def test_effect_lines(self):
+        # Feasibility (trappar/open-xy#36): a fifth token `effect` marks a send effect's number.
+        enabled, problems = L.parse_index(b'ringmod 1 21 on effect\nx 2 21 on effects\nsift 255 84 on\n')
+        self.assertEqual(enabled, [(1, 'ringmod', 1, 21, True, 'effect'), (3, 'sift', 255, 84, True)])
+        self.assertEqual(problems, [(2, 'malformed')])
+        self.assertEqual(L.write_index([('ringmod', 1, 21, True, 'effect'), ('sift', 255, 84, True)]),
+                         b'ringmod 1 21 on effect\nsift 255 84 on\n')
+
 
 class Glue(unittest.TestCase):
     def test_startup_without_loadable_is_unchanged(self):
@@ -326,7 +334,11 @@ class Glue(unittest.TestCase):
         from tooling.pipeline import config
         profile = config()
         sites = {int(p['address'], 16): p for p in profile['patches'] if p.get('service') == 'loadable'}
-        self.assertEqual(sorted(sites), [0x8d57c87a, 0x8d5b1324])
+        self.assertEqual(sorted(sites), [0x8d4e0a2c, 0x8d57c87a, 0x8d5b1324])
+        # The effect list's insert (feasibility, trappar/open-xy#36): stock's 8d5bd928 through the runtime.
+        fx = sites.pop(0x8d4e0a2c)
+        self.assertEqual((fx['kind'], fx['symbol'], fx['call'], fx['length']), ('hook', 'sdk_loader_fx_list', True, 4))
+        self.assertEqual(decode_branch(0x8d4e0a2c, bytes.fromhex(fx['before'])), (0x8d5bd928, True))
         for site, patch in sites.items():
             self.assertEqual((patch['kind'], patch['symbol'], patch['call'], patch['length']),
                              ('hook', 'sdk_loader_engine', True, 4))
@@ -706,7 +718,7 @@ class OnDemand(unittest.TestCase):
         self.assertIn('const bool kPreload = true;', text)
         # At the first job, before what the tracks name: each enabled slot in order, pinned once placed.
         job = body('void residency_job(u32) {')
-        self.assertLess(job.index('if (kPreload && jobs == 1) preload();'), job.index('for (u32 track = 0; track < 8; ++track)\n'))
+        self.assertLess(job.index('if (kPreload && jobs == 1) preload();'), job.index('if ((named >> k & 1) && static_cast<int>(s.registered) >= 1'))
         self.assertIn('load(k, named | named_slots() | pinned);', job)
         preload = body('void preload() {')
         self.assertIn('for (u32 k = 0; k < slot_count; ++k) {', preload)
@@ -729,7 +741,7 @@ class OnDemand(unittest.TestCase):
         lookup = body('int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {')
         self.assertNotIn('file_', lookup)
         self.assertIn('if (k >= slot_count) return 0;', lookup)
-        self.assertIn('if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;', lookup)
+        self.assertIn('if (s.off || s.effect || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;', lookup)
         self.assertIn('*factory = kFactories[k];', lookup)
         self.assertIn('if (kPreload) sdk_benchmark_loaded = benchmark_slot;', body('void sdk_loader_event(u32 kind) {'))
         with self.assertRaises(ValueError):

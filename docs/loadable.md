@@ -277,3 +277,29 @@ build's; the loadable area ends 16 KiB below the relocated tables in every build
   writes one line, `<root>/open-xy/core-audio.log` or `core-gui.log`: `core <role> reason=` (0 loaded, 1 no
   file, then the loader reasons above, 6 another stub interface), the file's and image's bytes, where, the
   edits, and each stage's cycles (`read- check- place- apply-cycles`, hexadecimal, 400 MHz).
+
+## A send effect from a file (feasibility)
+
+A stock-page effect (no Shift row, own audio on screen or bus shift) can be loadable: its file is kind 2,
+its audio part's entries `fx_factory` and `fx_parameter_name` (`fx_object.cpp.in`, without benchmark or idle
+hooks), and its index line ends in `effect`: `<id> <effect number> <page> on|off effect`
+([open-xy#36](https://github.com/trappar/open-xy/issues/36)). Both roles register it with
+`sdk_register_effect` under its catalog number, at the same times as a loadable synth, and it shows on
+stock's FX page (21) with its catalog entry's default words. There is no GUI part.
+
+- **The object.** Stock builds an effect in place in the mixer's 480-byte slot of its track (sends: 14, 15)
+  and calls it through its first word: process (+0x10), init (+0x14, after construction and on an engine
+  reset), dry level (+0x1c); no destructor runs. The slot's factory gives the object the runtime's method
+  table and keeps its address with the slot and generation (16 entries, one per mixer slot). While the slot
+  is not placed it is an absent effect: silent (no output, dry 0). Once placed, its next call builds it again
+  in place with the part's factory and gives it its last init, so the block after the load plays it; a
+  slot placed again (another generation) builds it again the same way.
+- **On demand.** The residency job reads the sends' requested (`84042700 + 4 * track`) and current
+  (`8404cb38 + 4 * track`) effects too: a slot either names is in use, so it loads when a send asks for it
+  (the GUI's effect setter `8d4e208c` sends message 0xa0 at once) and stays while stock still fades the old
+  object. The log's `engines` line ends `| fx <14 requested>/<14 current> <15 requested>/<15 current>`.
+- **The list.** Stock reads `fx_types` from `content/op1_factory.json` into its effect list as it is
+  (`8d4e08c4`, list `08038028`). A loadable build hooks that insert (`8d4e0a2c`, calling `8d5bd928`):
+  an entry whose number is an effect slot's stays only while the slot can play (registered from a file that
+  checked, or, read before the GUI role's slots, an enabled line whose file opens), logged
+  `fx-list t= slot= effect= gui-loaded= admitted|refused`.

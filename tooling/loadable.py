@@ -32,6 +32,8 @@ ABI_MAJOR, ABI_MINOR = EXPORTS['abi']
 EXPORT_NAMES = tuple(EXPORTS['exports'])
 MAGIC, STANDARD, DEVICE = b'XYMD', 3, b'OPXY'
 KIND_SYNTH = 1
+KIND_EFFECT = 2  # a send effect (feasibility, trappar/open-xy#36): registered in the effect table
+KINDS = (KIND_SYNTH, KIND_EFFECT)
 STOCK_OS = 0x00010201  # the one stock OS a part built here may call (draft 1 implementation choice)
 # magic standard header-bytes file-bytes crc abi-major abi-minor device stock-os kind id version flags
 # section-count section-table
@@ -83,6 +85,8 @@ VOICES, SHARED, DISPLAY_STATE = 1, 2, 3  # request purposes
 HAS_GUI_PART = 1  # header flag
 REQUEST_SECTIONS = (('.oxl_voices', VOICES), ('.oxl_shared', SHARED))
 ENTRIES = ('factory', 'parameter_name')  # the audio part's entry table (draft 1 implementation choice)
+# An effect's: fx_object.cpp.in's factory (constructs in place in stock's 480-byte slot) and names.
+FX_ENTRIES = ('fx_factory', 'fx_parameter_name')
 GUI_ENTRIES = ('display_reset', 'display_render', 'display_validate')  # the GUI part's (display_binding.cpp)
 # Why the GUI role drew a loaded machine's generic page instead of its GUI part (the log's
 # `display=generic reason=`); 13-17 are the part's placement refusals (REASONS).
@@ -162,7 +166,7 @@ def loaded(m):
 
 def is_body(m, step):
     """A loadable machine's objects that make its audio part instead of the base."""
-    return loaded(m) and (step == 'voice' or step.startswith(('source:', 'native:')))
+    return loaded(m) and (step in ('voice', 'fx_object') or step.startswith(('source:', 'native:')))
 
 
 def is_gui_part(m, step):
@@ -182,8 +186,10 @@ def disqualified(m):
     in the stock heap (tooling/voice_heap.py), which a load could not give back."""
     from . import audio_telemetry, track_stage, voice_heap
     from .definitions import device_identity
+    if m.kind == 'effect':
+        return effect_disqualified(m)
     if m.kind != 'synth':
-        return 'not a synth'
+        return 'not a synth or a send effect'
     definition = m.definition
     if definition['resources'].get('trackControl'):
         return 'a track control service (resources.trackControl)'
@@ -200,6 +206,31 @@ def disqualified(m):
     if 'voiceBytes' in definition['resources'] and voice_heap.on_heap(m):
         return 'voices in the stock heap (a pool above the static limit)'
     return None
+
+
+def effect_disqualified(m):
+    """Why a send effect cannot be loadable (feasibility, trappar/open-xy#36): one on stock's
+    FX page, without a service the base calls per machine (a Shift row, its own audio on
+    screen, a bus shift)."""
+    from . import audio_telemetry
+    from .adapters import shift_parameters
+    if m.display != 'stock':
+        return 'its own page (a GUI part for effects is not written yet)'
+    if shift_parameters(m.definition):
+        return 'a Shift row (the effect shift row service)'
+    if audio_telemetry.users([m]):
+        return 'its own audio on screen (the audio transport service)'
+    if m.definition['resources'].get('busShift'):
+        return 'a bus shift (send_bus.hpp)'
+    return None
+
+
+def kind_of(m):
+    return KIND_EFFECT if m.kind == 'effect' else KIND_SYNTH
+
+
+def entries_of(m):
+    return FX_ENTRIES if m.kind == 'effect' else ENTRIES
 
 
 def check_imports(m, bodies, part='audio'):
@@ -739,7 +770,7 @@ def checked(data, at, end, line_id, crc_checked=True, copy_room=True):
         raise Refused(8)
     if stock_os not in (0, STOCK_OS):
         raise Refused(9)
-    if kind != KIND_SYNTH:
+    if kind not in KINDS:
         raise Refused(10)
     id = raw_id.split(b'\0', 1)[0]
     if id.decode('latin-1') != line_id or raw_id[len(id):].strip(b'\0'):
@@ -812,7 +843,7 @@ def place(data, at, end, exports, line_id):
     start = -(-at // align) * align
     if start + size > end:
         raise Refused(17)
-    placed = place_part(f['sections'][b'AUDP'], start, end, exports, blocks, f['stock_os'], len(ENTRIES))
+    placed = place_part(f['sections'][b'AUDP'], start, end, exports, blocks, f['stock_os'], 2)  # ENTRIES or FX_ENTRIES
     return dict(placed, name=f['name'], record_flag=DESC_HEAD.unpack_from(f['desc'])[0])
 
 
@@ -1035,11 +1066,15 @@ def parse_index(data, slots=SLOTS):
     if len(data) > INDEX_BYTES:
         return [], [(0, 'too long')]
     enabled, problems, seen = [], [], set()
+    # An optional fifth token `effect` (feasibility, trappar/open-xy#36): the number is an effect's.
     for number, raw in enumerate(data.split(b'\n'), 1):
         line = (raw[:-1] if raw.endswith(b'\r') else raw).strip(b' \t')
         if not line:
             continue
         tokens = re.split(rb'[ \t]+', line)
+        effect = len(tokens) == 5 and tokens[4] == b'effect'
+        if effect:
+            tokens = tokens[:4]
         if len(tokens) != 4 or not ID.fullmatch(tokens[0].decode('latin-1')) or tokens[3] not in (b'on', b'off') or \
                 not all(NUMBER.fullmatch(t) and 1 <= int(t) <= 255 for t in tokens[1:3]):
             problems.append((number, 'malformed'))
@@ -1052,13 +1087,14 @@ def parse_index(data, slots=SLOTS):
         if len(enabled) == slots:
             problems.append((number, 'no free slot'))
             continue
-        enabled.append((number, id, int(tokens[1]), int(tokens[2]), tokens[3] == b'on'))
+        enabled.append((number, id, int(tokens[1]), int(tokens[2]), tokens[3] == b'on', *(('effect',) if effect else ())))
     return enabled, problems
 
 
 def write_index(lines):
-    """machines.txt from (id, engine, page, enabled) rows."""
-    text = ''.join(f'{id} {engine} {page} {"on" if on else "off"}\n' for id, engine, page, on in lines)
+    """machines.txt from (id, engine, page, enabled[, 'effect']) rows."""
+    text = ''.join(f'{id} {engine} {page} {"on" if on else "off"}{"".join(" " + k for k in kind)}\n'
+                   for id, engine, page, on, *kind in lines)
     require(parse_index(text.encode('ascii'))[1] == [], 'Malformed index')
     return text.encode('ascii')
 
@@ -1084,7 +1120,7 @@ def pack_machine(m, part, gui=None):
                 (b'AUDP', encode_part(part)),
                 (b'META', encode_meta({'name': getattr(m, 'name', m.id), 'description': getattr(m, 'description', ''),
                                        'packer': 'open-xy tooling/loadable.py', 'abi': f'{ABI_MAJOR}.{ABI_MINOR}'}))]
-    return pack(m.id, sections, flags=HAS_GUI_PART if gui else 0)
+    return pack(m.id, sections, flags=HAS_GUI_PART if gui else 0, kind=kind_of(m))
 
 
 def without_gui(data, id=None, name=None):
@@ -1105,7 +1141,7 @@ def link_body(directory, tools, execute, m, objects, address, room, exports, gui
     placing each part at `address` reproduces its link there, blocks included."""
     directory = Path(directory)
     part = link_part(directory, tools, execute, f'{m.id}.loadable', [directory / o for o in objects],
-                     directory / 'module.elf', address, room, exports, [f'{m.prefix}_{e}' for e in ENTRIES])
+                     directory / 'module.elf', address, room, exports, [f'{m.prefix}_{e}' for e in entries_of(m)])
     gui = link_part(directory, tools, execute, f'{m.id}.gui', [directory / o for o in gui_objects],
                     directory / 'module.elf', address, gui_room, exports,
                     [f'_{m.prefix}_{e}' for e in GUI_ENTRIES]) if gui_objects else None
