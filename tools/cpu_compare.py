@@ -33,7 +33,7 @@ def medians(package, runs):
     and, for a synth's runs, what it ran (a sweep build runs each synth many times). Each capture must be a
     benchmark of exactly this package, used once (as tooling.profile_report requires). A case is
     kept only where every run sounded it, and a stage only where every run recorded it. Also
-    whether it is a sweep build, the compile report, and the mixed run's stage names by case."""
+    whether it is a sweep build, the compile report and each mixed workload report's stage names (mix_stages)."""
     _, report, identity = package_data(package)
     expected, seen, values = report['benchmark_cases'], set(), {}
     stages = {case_key(c): mix_stages(c) for c in expected if c.get('kind') == 'mix'}
@@ -80,7 +80,7 @@ def main(argv=None):
     width = max([12] + [len(n) for n, _ in shared])
     print(f'{"case":{width}} {"stage":14} {"A %":>8} {"B %":>8} {"change":>9}')
     for name in dict.fromkeys(n for n, _ in shared):
-        named = mixes.get(name, NAMED)
+        named = mixes.get(name, NAMED)  # a mixed workload report: its total and each member's share
         for stage in every if args.all else sorted(named):
             if (name, stage) in a and (name, stage) in b:
                 x, y = a[(name, stage)], b[(name, stage)]

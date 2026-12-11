@@ -1114,11 +1114,12 @@ const u32 kAreaLimit = @AREA_LIMIT@;  // bytes, 0 for the whole area
 // the parts placed before it; 0 packs them, each at its own alignment.
 const u32 kPeriod = @PERIOD@;
 static_assert(kPeriod == 0 || (kPeriod >= 4096 && !(kPeriod & (kPeriod - 1))), "A power of two from 4 KiB");
+const u32 kPeriodLines = kPeriod ? kPeriod / kLine : 1;  // never a division by zero, even where unused
 u32 spread(const char* id, u32 align) {
     if (!kPeriod) return 0;
     u32 h = 0x811c9dc5u;
     for (u32 i = 0; i < 16 && id[i]; ++i) h = (h ^ static_cast<u8>(id[i])) * 0x01000193u;
-    return (h % (kPeriod / kLine) * kLine) & ~(align - 1);
+    return (h % kPeriodLines * kLine) & ~(align - 1);
 }
 const u32 kBlocks = kSlots;
 struct Block { u32 at, end, owner; };

@@ -28,8 +28,7 @@ struct Stats {
 inline u32 cycles() { return sdk_benchmark_cycles(); }
 // One diagnostic run in a machine's record (machine_record.hpp): a machine's isolated
 // callback, one of a drum kit's runs (run, with its argument) or, with neither, a
-// synth through stock's runner; reported at `metric`. A synth's standard run also names its
-// factory, for the mixed workload.
+// synth through stock's runner; reported at `metric`.
 struct Run {
     const char* name;
     const char* id;  // absolute symbol: the engine or effect ID
@@ -38,7 +37,6 @@ struct Run {
     u32 metric;
     Stats (*run)(u32);
     u32 argument;
-    void* (*factory)(u32);
 };
 // A swept synth control's setting in a sweep build (tooling/benchmark.py sweep_settings).
 struct Setting {

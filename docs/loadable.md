@@ -5,8 +5,9 @@ Steps 1-3 of the [standard](loadable-standard.md). `sdk.py build --loadable <id>
 (standard version 3) `<id>.xymod`, and writes the index that numbers it. A synth with a
 track control, a Shift row, hidden pages, a track stage, its own audio on screen, the device
 identity or voices in the stock heap is refused (`tooling/loadable.py` `disqualified`);
-shared state is a request block. What building it taught, with device measurements, is in
-[loadable-findings.md](loadable-findings.md).
+shared state is a request block. A loadable machine is not built together with the
+`l2_loader` or `hot_code` capability yet: both use the module reservation's free tail,
+which is the loadable area.
 
 ```sh
 python sdk.py build --machine <fm2op> --machine <sift> --machine <karplus> --loadable sift --loadable karplus \
@@ -136,7 +137,7 @@ not resident (one that failed, again only for 17):
   called into freed memory, whether or not stock silenced it at the engine change. A note that
   starts on a machine not loaded yet is silent until the next note after the load.
 - **Names.** The audio role's parameter names come from `DESC`, never from a part.
-- **Preload.** A development build with `--loadable-preload` (for [profiling](profiling.md#loaded-machines-and-the-mixed-run))
+- **Preload.** A development build with `--loadable-preload` (for [profiling](profiling.md#loaded-machines))
   places, at its first job, every enabled slot in the index's order before what the tracks name,
   so the arena's layout follows `machines.txt` (first fit from an empty arena), and pins those
   slots: they are never released. The GUI role then hands the benchmark its slots in the

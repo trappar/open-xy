@@ -1,8 +1,7 @@
 // Explicit diagnostic command only; no callbacks added to the audio path. The runs
 // come from the selected machines' records (machine_record.hpp), in their order; in a
 // build with --loadable-preload, each loaded synth's standard run follows, in the order of
-// machines.txt; with two or more synths, the mixed workload comes last.
-#include <opxy/audio.hpp>
+// machines.txt; a profiling build's mixed workload (benchmark_mix.hpp) comes last.
 #include "stock.hpp"
 #include "benchmark.hpp"
 #include "machine_record.hpp"
@@ -21,7 +20,6 @@ int (*volatile sdk_benchmark_loaded)(u32, const char**, u32*, void* (**)(u32)) =
 
 namespace {
 struct Test { u32 engine; const char* name; u32 setup; u32 parameter; };
-typedef void* (*Factory)(u32);
 using opxy::benchmark::Run;
 using opxy::benchmark::Setting;
 using opxy::platform::MachineRecord;
@@ -46,145 +44,107 @@ u32 whole_voice_average() {
 // It sets knobs 0..3 to midpoint, holds note 60/velocity 127 for 1000
 // 64-sample blocks, releases for 500, and emits one 120-byte report.
 void run(const Test* test, u32 index, u32 total) {
-    stock<void(void*, const Test*, u32, u32)>(0x8d57c848)(at<void>(0x84c696fc), test, index, total);
+    stock<void(void*, const Test*, u32, u32)>(0x8d57c848)(static_cast<void*>(stock_audio_engine), test, index, total);  // the engine: a data symbol (stock.hpp)
 }
 // A loaded synth's slot, from the runtime (benchmark.hpp sdk_benchmark_loaded): 0 past the
 // last one, 1 measurable now, 2 not.
-int loaded(u32 slot, const char** id, u32* engine, Factory* factory) {
-    int (*const lookup)(u32, const char**, u32*, Factory*) = sdk_benchmark_loaded;
+int loaded(u32 slot, const char** id, u32* engine, void* (**factory)(u32)) {
+    int (*const lookup)(u32, const char**, u32*, void* (**)(u32)) = sdk_benchmark_loaded;
     return lookup ? lookup(slot, id, engine, factory) : 0;
-}
-// The mixed workload (tooling/benchmark.py mix_case): the first kMixParts synths, the
-// built-in ones in record order and then the loaded ones, kMixNotes notes each, held for
-// the whole run. The whole goes to record kMixMetric, each machine's share to
-// kMixFirstMetric + its place.
-const u32 kMixParts = 5, kMixNotes = 2, kMixMetric = 3, kMixFirstMetric = 10, kMixFirstIndex = 192;
-// Phase increments, as stock fills them for a voice it renders (stock.hpp kPitchIncrements):
-// A4 and E5 at 44.1 kHz, the A4 the host estimate plays.
-const u32 kMixPitch[kMixNotes] = {42852281u, 64205876u};
-// The mix's synths: each one's factory, null for one that can't be measured now. Returns
-// how many there are.
-u32 mix_parts(Factory (&factories)[kMixParts]) {
-    u32 parts = 0;
-    for (u32 r = 0; r < sdk_machine_record_count && parts < kMixParts; ++r) {
-        const MachineRecord& m = record(r);
-        if (!m.run_count || !m.runs[0].factory) continue;
-        factories[parts++] = m.runs[0].ready() == 1 ? m.runs[0].factory : nullptr;
-    }
-    for (u32 slot = 0; parts < kMixParts; ++slot) {
-        const char* id = nullptr;
-        u32 engine = 0;
-        Factory factory = nullptr;
-        const int found = loaded(slot, &id, &engine, &factory);
-        if (!found) break;
-        factories[parts++] = found == 1 ? factory : nullptr;
-    }
-    return parts;
 }
 }
 
+#ifdef OPXY_L2_DATA
+// l2_data: an effect run's buffer is a region of spare L2 placed as a send's would be (l2_loader.cpp
+// sdk_l2_data_borrow), else the heap block as without it, and is given back when the run ends. callback_report arms
+// the borrow for the run of an effect the loader's table lists (sdk_l2_effects: its number and buffer bytes); the
+// run's one allocation of exactly those bytes takes it. Every other allocation is the heap's, as without it.
+#include "l2_data.hpp"
+extern "C" {
+extern const opxy::platform::l2_loader::data::Effects sdk_l2_effects __asm__("sdk_l2_effects");
+u32 sdk_l2_data_borrow(u32 bytes, u32* status) __asm__("sdk_l2_data_borrow");
+void sdk_l2_data_return(u32 base) __asm__("sdk_l2_data_return");
+}
+namespace { u32 l2_armed; }
+#endif
 namespace opxy { namespace benchmark {
 void* allocate(u32 bytes) {
     if (!bytes || bytes > 4u * 1024u * 1024u) return nullptr;
+#ifdef OPXY_L2_DATA
+    if (l2_armed && bytes == l2_armed) {
+        l2_armed = 0;
+        u32 status = 0;
+        if (const u32 at = sdk_l2_data_borrow(bytes, &status)) return reinterpret_cast<void*>(at);
+    }
+#endif
     const u32 heap = 0x08036aa4;
     stock<void(u32, i32)>(0x8c03e6f4)(word(heap), -1);
     void* block = stock<void*(u32, u32)>(0x8c048788)(word(heap + 4), bytes);
     stock<void(u32, u32, u32, u32)>(0x8c03e9c8)(word(heap), 0, 0, 0);
     return block;
 }
-void release(void* block) { stock<void(void*)>(0x8d4d2910)(block); }
+void release(void* block) {
+#ifdef OPXY_L2_DATA
+    namespace dd = opxy::platform::l2_loader::data;
+    const u32 at = static_cast<u32>(reinterpret_cast<Address>(block));
+    if (at >= dd::kFloor && at < dd::kTop) { sdk_l2_data_return(at); return; }
+#endif
+    stock<void(void*)>(0x8d4d2910)(block);
+}
 }}
 
+#ifdef OPXY_L2_DATA
+// l2_data: where the last effect run's buffer was (l2_loader.cpp sdk_l2_data_borrow): status, address, bytes.
+extern "C" u32 sdk_l2_data_case[3] __asm__("sdk_l2_data_case");
+// Records an effect run leaves at zero carry it (tooling/benchmark.py DATA_*): metric 19 the status (1 on-chip L2;
+// 3 DDR, it did not fit; 6 DDR, the spare L2 refused on this board; 7 DDR, no free region), 18 the address's KB above
+// 0x08040000 plus one, 17 its line phase modulo 8 KB (its data-cache set) plus one. Each value a record's maximum,
+// encoded as the loader's own status is (l2_loader.cpp put).
+static void data_status() {
+    const u32 status = sdk_l2_data_case[0], base = sdk_l2_data_case[1];
+    if (!status) return;
+    const u32 values[3][2] = {{19, status}, {18, base ? (base - 0x08040000u) / 1024u + 1u : 0u},
+                              {17, base ? (base & 8191u) / 32u + 1u : 0u}};
+    for (const auto& v : values) {
+        volatile u32* r = timing_record(v[0]);
+        const u32 cycles = (v[1] * 580352u + 65534u) / 65535u;
+        r[4] = cycles; r[5] = 0; r[6] = cycles; r[7] = 0; r[8] = cycles; r[9] = 0; r[10] = 1;
+    }
+    sdk_l2_data_case[0] = sdk_l2_data_case[1] = sdk_l2_data_case[2] = 0;
+}
+#endif
 // Existing diagnostics own these local timing records during command 0xc8.
 // Publish the isolated callback at its declared metric; never label it as a
 // whole stock voice. An inactive/failed fixture emits zero and the host refuses it.
-static void publish(u32 metric, const opxy::benchmark::Stats& value) {
-    volatile u32* record = timing_record(metric);
-    record[4] = value.maximum; record[5] = 0;
-    record[6] = value.minimum; record[7] = 0;
-    record[8] = value.total_low; record[9] = value.total_high;
-    record[10] = value.count;
-}
 static void callback_report(const Run& machine) {
+#ifdef OPXY_L2_DATA
+    for (u32 k = 0; k < sdk_l2_effects.count; ++k)
+        if (sdk_l2_effects.effect[k].id && sdk_l2_effects.effect[k].id == static_cast<const void*>(machine.id))
+            l2_armed = sdk_l2_effects.effect[k].bytes;
+#endif
     const opxy::benchmark::Stats value = machine.run ? machine.run(machine.argument) : machine.callback();
+#ifdef OPXY_L2_DATA
+    l2_armed = 0;
+#endif
     stock<void()>(0x8c0c7908)();
-    if (value.audible && value.count == opxy::benchmark::blocks) publish(machine.metric, value);
+    if (value.audible && value.count == opxy::benchmark::blocks) {
+        volatile u32* record = timing_record(machine.metric);
+        record[4] = value.maximum; record[5] = 0;
+        record[6] = value.minimum; record[7] = 0;
+        record[8] = value.total_low; record[9] = value.total_high;
+        record[10] = value.count;
+    }
+#ifdef OPXY_L2_DATA
+    data_status();
+#endif
     stock<void(u32)>(0x8c0c796c)(opxy::benchmark::blocks);
 }
-
-// The mixed workload: each part's factory gives kMixNotes voices (indices from
-// kMixFirstIndex, which stock leaves alone while playback is stopped), each started, then
-// all rendered once per block for 1,500 blocks with controls at midpoint and the phase
-// increments of its note, as stock renders a sounding voice; the notes are held throughout.
-// A block's time is every voice's render, with interrupts masked; each machine's share
-// goes to its own record. Stock's envelope, filter and mixing are not included. A part
-// that can't be measured now leaves the run empty, which the host refuses.
-typedef int (*Method)(void*, u32, u32);
-typedef int (*Render)(void*, i32*, const i32*);
-static const void* const* methods(void* object) { return *static_cast<const void* const* const*>(object); }
-static opxy::benchmark::Stats mix_run(const Factory (&factories)[kMixParts], u32 parts,
-                                      opxy::benchmark::Stats (&each)[kMixParts]) {
-    using opxy::benchmark::Stats;
-    Stats total = {};
-    for (u32 p = 0; p < parts; ++p)
-        if (!factories[p]) return total;
-    void* voices[kMixParts][kMixNotes] = {};
-    for (u32 p = 0; p < parts; ++p) {
-        each[p] = Stats{};
-        for (u32 n = 0; n < kMixNotes; ++n) {
-            void* voice = factories[p](kMixFirstIndex + p * kMixNotes + n);
-            voices[p][n] = voice;
-            reinterpret_cast<Method>(const_cast<void*>(methods(voice)[4]))(voice, 0, 0);
-        }
-    }
-    static const i32 controls[8] = {0x40000000, 0x40000000, 0x40000000, 0x40000000,
-                                    0x40000000, 0x40000000, 0x40000000, 0x40000000};
-    static i32 output[2 * opxy::block_frames];
-    volatile u32* pitch = at<volatile u32>(kPitchIncrements);
-    for (u32 block = 0; block < opxy::benchmark::blocks; ++block) {
-        opxy::benchmark::Masked masked;
-        u32 spent = 0;
-        for (u32 p = 0; p < parts; ++p) {
-            u32 share = 0;
-            for (u32 n = 0; n < kMixNotes; ++n) {
-                for (u32 i = 0; i < opxy::block_frames; ++i) pitch[i] = kMixPitch[n];
-                void* voice = voices[p][n];
-                const Render render = reinterpret_cast<Render>(const_cast<void*>(methods(voice)[2]));
-                const u32 start = opxy::benchmark::cycles();
-                render(voice, output, controls);
-                share += opxy::benchmark::cycles() - start;
-                total.observe(output, opxy::block_frames);
-            }
-            each[p].add(share);
-            spent += share;
-        }
-        total.add(spent);
-    }
-    for (u32 p = 0; p < parts; ++p)
-        for (u32 n = 0; n < kMixNotes; ++n)
-            reinterpret_cast<Method>(const_cast<void*>(methods(voices[p][n])[0]))(voices[p][n], 0, 0);
-    return total;
-}
-static void mix_report(const Factory (&factories)[kMixParts], u32 parts) {
-    static opxy::benchmark::Stats each[kMixParts];
-    const opxy::benchmark::Stats total = mix_run(factories, parts, each);
-    stock<void()>(0x8c0c7908)();
-    if (total.audible && total.count == opxy::benchmark::blocks) {
-        publish(kMixMetric, total);
-        for (u32 p = 0; p < parts; ++p) publish(kMixFirstMetric + p, each[p]);
-    }
-    stock<void(u32)>(0x8c0c796c)(opxy::benchmark::blocks);
-}
+#ifdef OPXY_BENCHMARK_MIX
+#include "benchmark_mix.hpp"
+#endif
 
 void sdk_benchmark_run() {
-    Factory factories[kMixParts] = {};
-    const bool mixed = mix_parts(factories) >= 2;  // the mixed run always reports
-    u32 total = 9 + mixed;
-    for (u32 slot = 0;; ++slot) {
-        const int found = loaded(slot, nullptr, nullptr, nullptr);
-        if (!found) break;
-        total += found == 1;
-    }
+    u32 total = 9;
     for (u32 r = 0; r < sdk_machine_record_count; ++r) {
         const MachineRecord& m = record(r);
         for (u32 i = 0; i < m.run_count; ++i) {
@@ -193,6 +153,14 @@ void sdk_benchmark_run() {
             if (i == 0 && m.defaults) total += m.setting_count + 1;  // and the heaviest positions together
         }
     }
+    for (u32 slot = 0;; ++slot) {
+        const int found = loaded(slot, nullptr, nullptr, nullptr);
+        if (!found) break;
+        total += found == 1;
+    }
+#ifdef OPXY_BENCHMARK_MIX
+    total += mix::report_count();  // the mixed workload's, after every machine's
+#endif
     for (u32 i = 0; i < 9; ++i) run(at<const Test>(0x8409f3b4) + i, i, total);
     u32 index = 9;
     for (u32 r = 0; r < sdk_machine_record_count; ++r) {
@@ -241,13 +209,13 @@ void sdk_benchmark_run() {
     for (u32 slot = 0;; ++slot) {
         const char* id = nullptr;
         u32 engine = 0;
-        Factory factory = nullptr;
-        const int found = loaded(slot, &id, &engine, &factory);
+        const int found = loaded(slot, &id, &engine, nullptr);
         if (!found) break;
         if (found != 1) continue;
         const Test test = {engine, id, 19, 0x40000000};
         run(&test, index++, total);
     }
-    // The mix's parts, rechecked after every other run.
-    if (mixed) mix_report(factories, mix_parts(factories));
+#ifdef OPXY_BENCHMARK_MIX
+    mix::run_all();
+#endif
 }

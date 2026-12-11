@@ -292,6 +292,14 @@ class Glue(unittest.TestCase):
         self.assertIn('void sdk_project_locks_frame() { sdk_loader_frame();', text)
         self.assertIn('void sdk_project_locks_loaded(void* a0, u32 a1) { sdk_loader_project(a0);', text)
 
+    def test_a_build_with_a_loaded_synth_generates_startup_with_the_hooks(self):
+        from tooling import native
+        with tempfile.TemporaryDirectory() as folder:
+            for services, hooked in (({'loadable'}, True), (set(), False)):
+                make = native.sdk_unit_source([], (), [], services, '0.0.0')
+                text = Path(make(Path(folder), 'startup')[1]).read_text()
+                self.assertEqual('sdk_loader_event(1);' in text, hooked)
+
     def test_default_build_has_no_loadable_part(self):
         from tooling import native
         machines = [machine('fm2op', False), machine('sift', False)]
@@ -445,6 +453,19 @@ class Glue(unittest.TestCase):
         self.assertIsNone(L.disqualified(machine(resources={'sharedBytes': 131332})))
         self.assertIsNotNone(L.disqualified(machine(resources={'trackControl': True})))
 
+    def test_not_built_with_the_on_chip_loader_or_hot_code(self):
+        # Both use the module reservation's free tail, which is the loadable area (trappar/open-xy#23).
+        from dataclasses import replace
+        from tooling import native
+        from tooling.extensions import extension_at
+        from tooling.pipeline import config
+        from machine_fixtures import fixture
+        synth = replace(fixture('probesynth'), loadable=1)
+        cpu = native.Collection([synth], [extension_at(Path(__file__).resolve().parents[1] / 'extensions/cpu')])
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, 'l2_loader or hot_code capability'):
+                native.compile_collection(folder, None, None, config(), cpu, {}, '0.0.0')
+
 
 BODY = r"""
     .text
@@ -567,7 +588,7 @@ class OnDemand(unittest.TestCase):
         self.assertIn('const u32 kPeriod = 16384;', text)
         # The runtime's offset is the same FNV-1a over the ID, and both of a load's trials use it.
         self.assertIn('h = (h ^ static_cast<u8>(id[i])) * 0x01000193u;', text)
-        self.assertIn('return (h % (kPeriod / kLine) * kLine) & ~(align - 1);', text)
+        self.assertIn('return (h % kPeriodLines * kLine) & ~(align - 1);', text)
         self.assertIn('const int n = victims(named, s.plan.bytes, s.plan.align, offset, order);', text)
         self.assertIn('start = reserve(sdram, s.plan.bytes, s.plan.align, k, offset);', text)
 

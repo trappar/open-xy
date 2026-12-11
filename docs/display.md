@@ -469,7 +469,7 @@ A synth targeting SDK 1.5, or an effect targeting SDK 1.7 that draws its own
 ```
 
 This is an optional machine.json entry. The path names a separate SVG fragment
-inside the machine, at most 64 KiB; redirects and paths outside the machine are
+inside the machine, at most 128 KiB (as `panel.svg.fragment` is); redirects and paths outside the machine are
 rejected. Start with a copy of `panel.svg.fragment`, then choose grayscale fills,
 strokes, text colors and off-screen palette donors. Retain every bound node,
 text and palette ID and its element type. Retain bound origins, ancestor
@@ -645,9 +645,9 @@ LFO amplitude stock prepared for the voice being rendered, before velocity and
 output gain; it is null outside an ordinary synth render on the device, in
 browser previews, in `track_process`, and always for an effect. Read it only during that `render` call and never keep the pointer.
 
-Browser previews run synths only, so an effect's snapshot reaches its page on
-the device alone. A host test calls `render` with a context from
-`opxy::HostTelemetryBank` in
+A browser preview gives an effect's page its own audio snapshots, with output
+levels unavailable ([previews](preview.md#send-effects)). A host test calls
+`render` with a context from `opxy::HostTelemetryBank` in
 [`opxy/audio_transport.hpp`](../sdk/include/opxy/audio_transport.hpp), whose
 tracks are 0..7; it tests an effect's `process` with an `opxy::AudioContext` it
 builds over its own words, with track 14 or 15.

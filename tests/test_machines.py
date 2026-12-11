@@ -247,6 +247,11 @@ class Identity(unittest.TestCase):
         m = fixture('probesynth')
         self.assertEqual((m.native_name, m.prefix), ('probesynth', 'probesynth'))
 
+    def test_extension_only_collection_requires_a_selected_extension(self):
+        self.assertEqual(machines.collection([{'extension': '/example'}, {'hot_code': '/inputs'}]), [])
+        with self.assertRaisesRegex(ValueError, 'Collection needs machines'):
+            machines.collection([{'hot_code': '/inputs'}])
+
     def test_collection_rejects_conflicting_identities(self):
         # Fixed numbers belong to their own machines, so two may never share one.
         clash = dict(machines.FIXED_NUMBERS, copy=dict(engine=34, page=2))
@@ -439,6 +444,13 @@ class OutsideMachines(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Track control'):
             machines.machine_at(self.folder)
         self.numberless(self.folder, sdk='1.9')
+        self.assertEqual(machines.machine_at(self.folder).id, 'fmcopy')
+        definition['resources']['trackControl']['inputNotes'] = True
+        (self.folder / 'definition.json').write_text(json.dumps(definition), encoding='utf-8')
+        self.numberless(self.folder, sdk='1.36')
+        with self.assertRaisesRegex(ValueError, 'Track control live input'):
+            machines.machine_at(self.folder)
+        self.numberless(self.folder, sdk='1.37')
         self.assertEqual(machines.machine_at(self.folder).id, 'fmcopy')
 
     def test_a_drum_kits_pad_mix_needs_the_sdk_that_adds_it(self):
@@ -982,6 +994,41 @@ class OutsideMachines(unittest.TestCase):
                                lambda self, *a, **k: json.dumps(value) if self == path else real(self, *a, **k)):
             with self.assertRaisesRegex(ValueError, 'instrument preset folder'):
                 machines.machine_at(FOLDER / 'probefx')
+
+
+class LongPaths(unittest.TestCase):
+    """Windows 8.3 short names (C:\\Users\\RUNNER~1) are written out before the redirect checks."""
+
+    def windows(self, names):
+        """A stand-in for ctypes on Windows: GetLongPathNameW expands the paths in `names`."""
+        class Buffer:
+            def __init__(self, size):
+                self.value = ''
+
+        def expand(path, buffer, size):
+            full = names.get(path)
+            if full is None:
+                return 0
+            if buffer is None:
+                return len(full) + 1
+            buffer.value = full
+            return len(full)
+        kernel = mock.Mock(GetLongPathNameW=expand)
+        return mock.Mock(windll=mock.Mock(kernel32=kernel), create_unicode_buffer=Buffer)
+
+    def test_short_names_are_written_out_and_other_paths_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            short, full = os.path.join(directory, 'RUNNER~1'), os.path.join(directory, 'runneradmin')
+            fake = self.windows({short: full})
+            # Only long_path's own platform switch: patching os.name would make pathlib build
+            # WindowsPath, which Python before 3.13 refuses off Windows.
+            with mock.patch.object(machines, 'WINDOWS', True), mock.patch.dict('sys.modules', {'ctypes': fake}):
+                self.assertEqual(machines.long_path(short), Path(full))
+                missing = os.path.join(directory, 'missing')
+                self.assertEqual(machines.long_path(missing), Path(missing))
+
+    def test_elsewhere_it_is_the_absolute_path(self):
+        self.assertEqual(machines.long_path('.'), Path(os.path.abspath('.')))
 
 
 if __name__ == '__main__':
