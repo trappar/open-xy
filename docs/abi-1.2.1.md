@@ -35,7 +35,8 @@ version is rejected. The output differs from stock in exactly these places:
 | Per-key sends | 6, one the track call | Lets a drum kit's keys follow the track's FX I and FX II sends or send their own amounts; linked only with a `padMix` kit or a `drumline_page` extension |
 | Track stages | the track call | Runs a synth's [track stage](api.md#track-stage) on its tracks' voice sums ([track stage](#track-stage)); linked only with a synth declaring `trackStage` |
 | Step locks of a kit's Shift fields | 3 | Notes the [step-lock handle](#step-lock-handles) the sequencer's lock pass applied, and adds that step's locks for the played key to its pan, level, pad controls and sends when its note starts, or a synth's [Shift row](#a-synths-shift-row) locks to its live words; linked only with a `padMix` kit, a Shift-row synth or a `drumline_page` extension |
-| A kit's amp envelope | 1 | Wraps the drum renderer's filter-envelope step for each voice to publish the voice's note-off to its adapter; linked only with a kit declaring [`ampEnvelope`](#the-drum-kit-controls) |
+| A kit's amp envelope | 1 | Wraps the drum renderer's filter-envelope step for each voice to publish the voice's note-off to its adapter; linked only with a kit declaring [`ampEnvelope`](#the-drum-kit-controls) or `trackEnvelope` |
+| A kit's track envelope page | 2 | Answers stock's drum test as a synth's at M2's page choice and the envelope page's tabs, so a `trackEnvelope` kit's M2 is the synth ADSR page; linked only with such a kit |
 | Drumline's second page | 2 | Shows stock Drumline's second page and wraps its voices' render for an extension's per-hit processor and settings; linked only with a [`drumline_page` extension](drumline-page.md) |
 | Keyboard octaves | 1 | Publishes the track keyboard octave for sample engines, drum kits and note players |
 | Note players | 8 | Routes owned player construction, project loading, controllers, enum editing, a paged player's encoder 4 click and names |
@@ -110,9 +111,10 @@ The `played_pad` service has no edit: it links the [drum trigger](#screens)
 snapshot (`drum_trigger.cpp`) only with a kit declaring SDK 1.21 or later,
 whose screen reads it. The [drum-kit controls](#the-drum-kit-controls) are the
 `kit_controls` service, which has no edit and links their GUI unit only with a
-kit declaring `padVolume`, `padRandom` or `ampEnvelope`, and the
+kit declaring `padVolume`, `padRandom`, `ampEnvelope` or `trackEnvelope`; the
 `amp_envelope` service, the amp envelope's one hook, only with a kit
-declaring `ampEnvelope`. The [track filter](#the-track-filter-on-kit-voices) on
+declaring `ampEnvelope` or `trackEnvelope`; and the `track_envelope` service,
+M2's two page hooks, only with a kit declaring `trackEnvelope`. The [track filter](#the-track-filter-on-kit-voices) on
 kit voices needs no hook: it is in every kit's adapter.
 A [`drumline_page` extension](drumline-page.md) uses the `drumline` service and
 also those of samples, octaves, drum transport, sends and the note-start hooks,
@@ -2144,6 +2146,30 @@ track words 32..35: the wrapper publishes the voice's amp release request (voice
 has already closed, `8d51afc4`) for the render that follows (whose adapter takes and clears it), then calls the
 stepper unchanged, so the filter envelope is stock's for every kit.
 
+For `trackEnvelope` (`drum_track_envelope.cpp`, the `track_envelope` service)
+M2's page comes from the instrument controller's page choice `8c0b1198`: its M2
+case gives Drumline (engine 4) its own page 9, then asks the drum predicate
+`8d5b79f0` at `8c0b127c` (an 8-byte absolute call, engine in R0): a drum engine
+gets the drum sampler's amp page `0x19`, any other the synth ADSR page `0x18`.
+The envelope page's frame `8d5292bc` asks it once more at `8d529384` (a 4-byte
+call) to leave out the amp tab on a drum track's filter envelope (sub-page 2,
+Shift + M2). Both calls go to `sdk_track_envelope_drum`, which answers 0 for a
+`trackEnvelope` kit and stock's answer for any other engine. The page's knobs
+write words 8..11 through the encoder handler `8c0b12e4` (`8d5ad5bc`), which
+tests the drum predicate only on the engine page, and stock's set `8d5acf28`
+publishes words 8 and up for every engine. The adapter takes the words from
+the render's track words (the drum renderer's track record, `[SP + 0xc]` at
+`8d51b55a`; words 32..35 there are the filter envelope at `+0x80`) and steps
+them as stock's synth stepper `8d50e358` does, with the attack table at
+`8404650c` and the decay table at `8404670c` (decay by `word >> 24`, at least
+table entry 1's factor as stock's stepper takes it, release by
+`127 - (word >> 24)`, each factor raised to the 64th per block), and takes a
+note-off from the `amp_envelope` hook above in any stage, as stock's
+`8d50e110` does. Not yet checked on the device: other screens that ask the
+drum predicate about M2 (the envelope copy and paste at `8c0b1afc` and
+`8c0b1b94` still treat the kit's envelope as a drum's), and the LFO pages'
+names for the amp words (`8d4d7f88`, still the drum sampler's row).
+
 The shared GUI units reach the controls' unit (`drum_kit_controls.cpp`) only in a
 build with such a kit, which compiles every SDK unit with `OPXY_KIT_CONTROLS`.
 In a browser selection of such a build that leaves those kits out, the calls
@@ -2650,6 +2676,24 @@ continuous-motion acceleration, clamp to the choice range, and publish the
 bucket centre through stock's player-parameter setter. Other mappings retain
 stock's bucket counts or continuous editor. Both preserve pattern storage and
 dirty state. Stock players replay the displaced step-count query and continue stock.
+From SDK 1.44 the hook also adds each turn's signed detents without Shift (or
+on a player without a shift row) to the encoder's wrapping count in the
+player's slot (`PlayerTurns::turns[row + k]`, `+0x1048`, right after the
+input, and one more `events`, `+0x1068`), before the edit and whatever the
+control does: an enum's word stops at its ends, the count never does, and an
+absent slot's encoder counts too. They are not part of the input: the
+lifecycle's kept copies leave them out, so their room is unchanged, and
+`sdk_player_build` zeroes them at every build, a restoring one too, with the
+mark beside them (`read`, eight 16-bit words at `+0x106c`) of the counts the
+player's adapter last handed to a press or an update. A player declaring
+`encoderTurns` reads them as `Controls.turns` and, from the mark,
+`Controls.turned` ([api](api.md#a-players-encoder-turns-sdk-144)). Its `Player`
+record's last member (`turns_only`, called with the object) calls its optional
+`turns_only(const State&, const Controls&)` or `turns_only(const State&)`, the
+Controls built from the object as the next tick will read them: an encoder whose
+bit it sets is counted and the hook returns handled
+without editing its control. Every other player's record leaves it null and its
+code is unchanged, and the hook site and its stock addresses are as before.
 
 A paged player's press arrives through the synth press handler
 (`sdk_synth_press`) while the player controller (vtable `8400d320`) is on top,
@@ -2731,11 +2775,13 @@ everything they add to `player_object.cpp.in` is inside those conditions, so a
 player declaring none preprocesses to its unit without them. `players.cpp` and
 every other unit compile as in a build without the service.
 
-The service keeps 120 bytes of words at `+0x1080` of the track's 64 KiB slot
-(116 before SDK 1.44 appended the global state's generation, 112 before SDK 1.41 appended the writing count, 108 before SDK 1.39 appended the
+The service keeps 124 bytes of words at `+0x1080` of the track's 64 KiB slot
+(120 before SDK 1.44's encoder turns appended the turn events a drain read; 116
+before the global state's generation, also SDK 1.44; 112 before SDK 1.41 appended the writing count, 108 before SDK 1.39 appended the
 Shift button counts a drain read), after the
 input (which ends at `+0x1048`; `+0x1044` before SDK 1.39 appended
-`shift_presses`), and from `+0x1100` one copy of `State`, the input and the
+`shift_presses`) and the turn counts and their mark (`+0x1048` to `+0x107c`, SDK 1.44), and
+from `+0x1100` one copy of `State`, the input and the
 eight parameter words the menu overwrote (2152 bytes, at a 2160-byte stride) per
 owned type 6..31, the last of which ends at `+0xec58` (`+0xec60` by stride). Stock objects end below `+0x480`, and the factory
 constructs only that object in the slot.
@@ -2942,6 +2988,27 @@ its machine ID and its adapter's calls of its own `save` and `load` on a
 - **Memory.** Eight entries of 1024 bytes and their headers, a `State` copy and
   the 1024-byte output buffer, and the kept copy being read (1056 bytes): about
   12.3 KiB of the service's own data.
+- **More room** (SDK 1.44, `projectStateBytes`). A build with a player declaring
+  a room other than 1024 compiles the service alone with `OPXY_PLAYER_PROJECT_SIZES`
+  (each such player's ID and room, `OPXY_PROJECT_BIG` above 1024; `tooling/native.py`
+  `project_state_sizes`); its own buffers stay at 1024. A player declaring more compiles
+  its own units with `OPXY_PLAYER_PROJECT_ROOM` and its adapter holds the service's
+  buffers for it (`project_room_bytes(n)`: eight entries, the output, the kept copy
+  being read and eight staged kept copies, each 44 bytes more), which its `PlayerSavedMore`
+  (`players.hpp`) gives the service. That player's `save` gets its room, its tracks are
+  sized at it (87 bytes plus its room in base64), an entry or kept copy is staged only
+  within its room, and its kept copies wait in its buffers, not the slot's pool. Every
+  other player is given 1024 and read back to 1024. Without such a player the service's
+  object is the one built before the option.
+- **Extra state** (SDK 1.44, `stateExtraBytes`). The declaring player's adapter
+  keeps nine banks of its bytes (one per instrument track, then the save's copy),
+  which its `PlayerSavedMore` gives the service, and defines `opxy::player::state_extra`,
+  which maps a `State` inside track t's 64 KiB slot (from `0x84efc7a8 + (t << 16)`) to
+  bank t and any other address to the copy's bank. The service, compiled with
+  `OPXY_PLAYER_PROJECT_EXTRAS` (each such player's ID and bytes), copies the track's
+  bank into the copy's beside each copy of `State` it saves (`copy_state` and
+  `kept_copy`, inside the same writing count check). A project load's `load` runs on
+  the track's slot, so it fills the track's bank.
 - **Kept copies of other players.** After the locks are sized, the writer passes the
   room left (`sdk_project_players_room`) and the service measures the `kept`
   object within it, then writes exactly that or less; `sdk_companion_reserved`

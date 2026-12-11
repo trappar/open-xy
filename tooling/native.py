@@ -23,7 +23,7 @@ import threading
 import xml.etree.ElementTree as ET
 
 from . import audio_telemetry, benchmark, data_moves, extensions, hot_code, l2_escape, l2_hot, l2_loader, load_governor, records, release_floor, rom_float, runtime, screen, startup_label, stock_content, stock_limits, stock_tables, track_stage, voice_heap
-from .adapters import (kit_controls, model_edit, pad_mix, player_buttons, player_instrument, player_lifecycle, player_global_state, player_pattern_loop, player_run_after_reset, player_project_state, played_pad, aux_preset_files, catalog_entry,
+from .adapters import (kit_controls, model_edit, pad_mix, player_buttons, player_instrument, player_lifecycle, player_turns, player_global_state, player_pattern_loop, player_run_after_reset, player_project_state, player_project_bytes, player_state_extra, played_pad, aux_preset_files, catalog_entry,
                        check_aux_presets, check_track_controls, generate_control, generate_display, generate_fx_object,
                        generate_player_object, generate_registration, generate_registration_stock, generate_sample_voice,
                        generate_screen, generate_screen_order, generate_voice, preset_files, track_control)
@@ -416,6 +416,10 @@ PLAYER_INSTRUMENT_DEFINE = '-DOPXY_PLAYER_INSTRUMENT=1'
 # the player_buttons service counts them (player_buttons.cpp). No SDK unit, and no other
 # machine's, compiles with it.
 PLAYER_BUTTONS_DEFINE = '-DOPXY_PLAYER_BUTTONS=1'
+# Defined for the own units of a note player declaring resources.encoderTurns (SDK 1.44): its
+# Controls.turns (opxy/player.hpp), which players.hpp appends to its controls from the counts
+# players.cpp keeps for every player. No SDK unit, and no other machine's, compiles with it.
+PLAYER_TURNS_DEFINE = '-DOPXY_PLAYER_TURNS=1'
 # Defined for every SDK unit of a build with a kit declaring modelEdit (SDK 1.25): the
 # shared editor's call into its editor (drum_model_edit.hpp). Every other build compiles
 # those units as before.
@@ -474,9 +478,13 @@ def controls_defines(m):
     compiles its code (its own units, its preview and its page check): Controls.instrument
     for a player reading its track instrument (adapters.player_instrument: one declaring
     resources.trackInstrument, or SDK 1.25 to 1.30); Controls.shift_presses for one declaring
-    shiftButtons (adapters.player_buttons, SDK 1.39); none otherwise."""
+    shiftButtons (adapters.player_buttons, SDK 1.39); Controls.turns for one declaring
+    encoderTurns (adapters.player_turns, SDK 1.44); opxy::player::state_extra for one declaring
+    stateExtraBytes (adapters.player_state_extra, SDK 1.44); none otherwise."""
     return (((PLAYER_INSTRUMENT_DEFINE,) if player_instrument(m) else ()) +
-            ((PLAYER_BUTTONS_DEFINE,) if player_buttons(m) else ()))
+            ((PLAYER_BUTTONS_DEFINE,) if player_buttons(m) else ()) +
+            ((PLAYER_TURNS_DEFINE,) if player_turns(m) else ()) +
+            (('-DOPXY_PLAYER_STATE_EXTRA=%d' % player_state_extra(m),) if player_state_extra(m) else ()))
 
 
 def own_unit_defines(m):
@@ -496,7 +504,10 @@ def own_unit_defines(m):
     stored = ('-DOPXY_PLAYER_GLOBAL=1',) if player_global_state(m) else ()
     # runAfterReset (SDK 1.44): running() alone decides after stock's reset or all-notes-off.
     after = ('-DOPXY_PLAYER_RUN_AFTER_RESET=1',) if player_run_after_reset(m) else ()
-    return controls_defines(m) + lifecycle + saved + loops + stored + after
+    # A room above the default (projectStateBytes, SDK 1.44): its adapter holds the service's buffers for it.
+    from .definitions import PROJECT_STATE_DEFAULT
+    room = (PROJECT_ROOM_DEFINE + str(player_project_bytes(m)),) if player_project_bytes(m) > PROJECT_STATE_DEFAULT else ()
+    return controls_defines(m) + lifecycle + saved + loops + stored + after + room
 
 
 def build_jobs():
@@ -750,7 +761,7 @@ SDK_UNITS = ('divide', 'sample_kernel', 'memory', 'registration', 'registration_
              'players', 'player_hooks', 'keyboard_octaves', 'sample_overview', 'sample_overview_stock',
              'drum_machines', 'drum_values_stock', 'drum_synthesis_stock', 'drum_trigger', 'drum_hooks',
              'mixer', 'mixer_hooks', 'drum_send', 'drum_send_hooks', 'track_call', 'track_stage', 'drum_locks',
-             'lock_handles', 'drumline', 'drumline_hooks', 'synth_shift_hooks', 'drum_kit_controls', 'drum_amp_envelope',
+             'lock_handles', 'drumline', 'drumline_hooks', 'synth_shift_hooks', 'drum_kit_controls', 'drum_amp_envelope', 'drum_track_envelope',
              'telemetry_protocol', 'telemetry_native', 'telemetry_hooks', 'telemetry_registry', 'device_identity',
              'device_identity_hooks', 'sample_studio_host', 'sample_studio_hooks', 'sample_studio_audio', 'master_bus',
              'track_instrument', 'track_instrument_hooks', 'player_lifecycle', 'player_lifecycle_hooks', 'player_buttons', 'player_project', 'player_loops', 'player_global',
@@ -791,9 +802,11 @@ UNIT_SERVICES['drum_synthesis_stock'] = 'drums'
 # or later links it, the one kind of screen that calls it (screen_drawing.hpp played_pad).
 UNIT_SERVICES['drum_trigger'] = 'played_pad'
 # The drum-kit controls (SDK 1.23): their GUI unit only with a kit declaring any of them,
-# and the note-off hook an ampEnvelope kit's adapter reads only with such a kit.
+# and the note-off hook an ampEnvelope or trackEnvelope kit's adapter reads only with such a
+# kit; a trackEnvelope kit's M2 page (the synth ADSR page) only with one.
 UNIT_SERVICES['drum_kit_controls'] = 'kit_controls'
 UNIT_SERVICES['drum_amp_envelope'] = 'amp_envelope'
+UNIT_SERVICES['drum_track_envelope'] = 'track_envelope'
 # A note player's track instrument (SDK 1.31, track_instrument.cpp): its publication, the
 # compositor hook's entry that runs it and Controls.instrument, only with a player declaring it.
 UNIT_SERVICES.update(dict.fromkeys(('track_instrument', 'track_instrument_hooks'), 'track_instrument'))
@@ -806,6 +819,32 @@ UNIT_SERVICES['player_buttons'] = 'player_buttons'
 # Players' project state (SDK 1.41, player_project.cpp): what each track's player keeps in the
 # companion's open-xy.players, only with a player declaring projectState.
 UNIT_SERVICES['player_project'] = 'player_project'
+# The player_project unit of a build with a player declaring a room other than the default
+# (resources.projectStateBytes, SDK 1.44) or extra state (stateExtraBytes): each such player's room
+# by machine ID (OPXY_PROJECT_SIZE(id, bytes), or OPXY_PROJECT_BIG(id, bytes) above the default,
+# whose buffers that player's own object holds as <id>_project_room); and each player's extra
+# state (OPXY_PROJECT_EXTRA(id, bytes), whose banks its adapter names <id>_state_extra_bank). Every
+# other build, and every other unit, compiles as without the options.
+PROJECT_SIZES_DEFINE = '-DOPXY_PLAYER_PROJECT_SIZES='
+PROJECT_EXTRAS_DEFINE = '-DOPXY_PLAYER_PROJECT_EXTRAS='
+# A player's own units with a room above the default: its buffers (player_object.cpp.in).
+PROJECT_ROOM_DEFINE = '-DOPXY_PLAYER_PROJECT_ROOM='
+
+
+def project_state_sizes(machines):
+    """The player_project unit's extra defines for `machines`: () when no player declares a room other
+    than the default or extra state, so the unit is the one a build without the options makes."""
+    from .definitions import PROJECT_STATE_DEFAULT
+    sized = sorted((m.id, player_project_bytes(m)) for m in machines
+                   if player_project_bytes(m) and player_project_bytes(m) != PROJECT_STATE_DEFAULT)
+    extras = sorted((m.id, player_state_extra(m)) for m in machines if player_project_bytes(m) and player_state_extra(m))
+    if not sized and not extras:
+        return ()
+    return (PROJECT_SIZES_DEFINE + ''.join(('OPXY_PROJECT_BIG(%s,%d)' if bytes > PROJECT_STATE_DEFAULT else 'OPXY_PROJECT_SIZE(%s,%d)')
+                                           % (name, bytes) for name, bytes in sized),
+            *((PROJECT_EXTRAS_DEFINE + ''.join('OPXY_PROJECT_EXTRA(%s,%d)' % entry for entry in extras),) if extras else ()))
+
+
 # A player's pattern loop (SDK 1.44, player_loops.cpp): the sequencer's step pass hook's entry
 # in a build without the step-lock handles, only with a player declaring patternLoop.
 UNIT_SERVICES['player_loops'] = 'player_loops'
@@ -882,8 +921,9 @@ def service_users(machines):
     they declare ('trackControl', 'auxTrack', 'hidePages', 'padMix', 'synthShift': a synth's
     Shift row, whose presets and step locks use the drums and drum_locks services;
     'playedPad': a drum kit declaring SDK 1.21 or later, whose screen reads the played pad;
-    'trackStage': a synth's track stage; 'kitControls': a drum kit declaring padVolume, padRandom
-    or ampEnvelope, and 'ampEnvelope' one declaring ampEnvelope; 'audioTransport': a machine
+    'trackStage': a synth's track stage; 'kitControls': a drum kit declaring padVolume, padRandom,
+    ampEnvelope or trackEnvelope, 'ampEnvelope' one declaring ampEnvelope and 'trackEnvelope' one
+    declaring trackEnvelope; 'audioTransport': a machine
     whose screen shows its own audio; 'deviceIdentity': a machine of any kind declaring
     deviceIdentity; 'trackInstrument': a note player declaring it; 'controlUpdates', 'lifecycle',
     'saveShift', 'shiftButtons': a note player declaring them;
@@ -915,6 +955,7 @@ def service_users(machines):
             ['trackStage' for m in machines if track_stage.track_stage(m) is not None] +
             ['kitControls' for m in machines if kit_controls(m)] +
             ['ampEnvelope' for m in machines if kit_controls(m) & 4] +
+            ['trackEnvelope' for m in machines if kit_controls(m) & 8] +
             ['trackInstrument' for m in machines if player_instrument(m)] +
             [k for m in machines for k in player_lifecycle(m)] +
             ['shiftButtons' for m in machines if player_buttons(m)] +
@@ -1903,6 +1944,8 @@ def sdk_unit_source(machines, defines, headers, services, version, chosen_source
                                         checkpoint='checkpoint' in services))
         if step == 'output_slack' and LATE_BLOCKS in services:
             return 'cxx', TEMPLATES + 'output_slack.cpp', includes(), (*defines, LATE_BLOCKS_DEFINE)
+        if step == 'player_project' and project_state_sizes(machines):
+            return 'cxx', TEMPLATES + 'player_project.cpp', includes(), (*defines, *project_state_sizes(machines))
         if step == 'l2_loader' and data:
             return 'cxx', str(l2_data_unit(folder, machines)), includes(), (
                 *defines, L2_WIDE_DEFINE, *((L2_PLACEMENT_DEFINE,) if mix else ()), *data)

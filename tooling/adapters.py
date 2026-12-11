@@ -385,11 +385,13 @@ def played_pad(m):
 
 def kit_controls(m):
     """A drum kit's drum-kit controls (SDK 1.23) as drum_kit_controls.hpp's bits: padVolume 1,
-    padRandom 2, ampEnvelope 4; 0 for a kit declaring none, whose generated code is as before."""
+    padRandom 2, ampEnvelope 4, trackEnvelope 8; 0 for a kit declaring none, whose generated code is
+    as before."""
     if getattr(m, 'kind', 'synth') != 'drum':
         return 0
     resources = m.definition['resources']
-    return sum(bit for bit, key in ((1, 'padVolume'), (2, 'padRandom'), (4, 'ampEnvelope')) if resources.get(key, 0))
+    return sum(bit for bit, key in ((1, 'padVolume'), (2, 'padRandom'), (4, 'ampEnvelope'), (8, 'trackEnvelope'))
+               if resources.get(key, 0))
 
 
 def kit_amp_defaults(m):
@@ -432,6 +434,13 @@ def player_buttons(m):
     if getattr(m, 'kind', 'synth') != 'player':
         return 0
     return sum(1 << SHIFT_BUTTONS.index(b) for b in m.definition['resources'].get('shiftButtons', ()))
+
+
+def player_turns(m):
+    """Whether a note player reads Controls.turns (resources.encoderTurns, SDK 1.44): its own units
+    compile with OPXY_PLAYER_TURNS (native.py). players.cpp counts the turns for every player, so
+    no service is linked and no other unit of its build changes. False for every other kind."""
+    return getattr(m, 'kind', 'synth') == 'player' and bool(m.definition['resources'].get('encoderTurns', 0))
 
 
 def model_edit(m):
@@ -1746,6 +1755,7 @@ def generate_player_object(directory, m):
     values.update(player_saved_values(m, values))
     values.update(player_loop_values(m, values))
     values.update(player_global_values(m, values))
+    values.update(player_turns_values(m, values))
     if m.display in ('player', 'drawing'):
         p = m.prefix
         titles = [json.dumps(parameter['label'].lower()) for parameter in m.definition['parameters']]
@@ -1820,6 +1830,24 @@ def player_project_state(m):
     return getattr(m, 'kind', 'synth') == 'player' and bool(m.definition['resources'].get('projectState', 0))
 
 
+def player_project_bytes(m):
+    """The most a note player's save may write (resources.projectStateBytes, SDK 1.44): its declared
+    room, else the default (definitions.PROJECT_STATE_DEFAULT, opxy::player::project_state_bytes);
+    0 for a player without projectState and every other kind."""
+    from .definitions import PROJECT_STATE_DEFAULT
+    if not player_project_state(m):
+        return 0
+    return m.definition['resources'].get('projectStateBytes', PROJECT_STATE_DEFAULT)
+
+
+def player_state_extra(m):
+    """The extra bytes the SDK keeps for a note player on each track beside State
+    (resources.stateExtraBytes, SDK 1.44), 0 for none."""
+    if getattr(m, 'kind', 'synth') != 'player':
+        return 0
+    return m.definition['resources'].get('stateExtraBytes', 0)
+
+
 def player_pattern_loop(m):
     """Whether a note player is told of each new pass through its pattern (resources.patternLoop,
     SDK 1.44): its Player then names its loop call (player_loops.cpp) and its build links the
@@ -1857,6 +1885,30 @@ def player_global_values(m, values):
                 SHIFT=values['SHIFT'] or ', nullptr')
 
 
+def player_turns_values(m, values):
+    """A player's encoder turns (SDK 1.44): its Player's last member calls its optional
+    turns_only(const State&, const Controls&) or turns_only(const State&) (the first where it has
+    both), the encoders whose turns the turn entry only counts (0 without one), with the Controls
+    its next tick will read, or nothing, which leaves the generated source of a player without encoderTurns as it
+    was. The members before it are written out where they were left to their defaults."""
+    if not player_turns(m):
+        return dict(TURNS_TABLE='', TURNS='')
+    # Found through State's namespace (as running() is), so a player without one compiles.
+    table = ('template<class S, class C> auto turns_only_of(const S& s, const C& c, int)\n'
+             '    -> decltype(opxy::u32(turns_only(s, c))) { return turns_only(s, c); }\n'
+             'template<class S, class C> auto turns_only_of(const S& s, const C&, long)\n'
+             '    -> decltype(opxy::u32(turns_only(s))) { return turns_only(s); }\n'
+             'template<class S, class C> opxy::u32 turns_only_of(const S&, const C&, ...) { return 0; }\n'
+             '// The controls as its next tick will read them: a Shift-row turn the tick has not yet\n'
+             '// applied to State is in them already.\n'
+             'static opxy::u32 turns_only_player(void* object) {\n'
+             '    const auto controls = OPXY_PLAYER_CONTROLS(object);\n'
+             '    return turns_only_of(static_cast<const State&>(state(object)), controls, 0);\n}\n')
+    return dict(TURNS_TABLE=table, TURNS=', &turns_only_player', GLOBAL=values['GLOBAL'] or ', nullptr',
+                LOOP=values['LOOP'] or ', nullptr', SAVED=values['SAVED'] or ', nullptr',
+                BUTTONS=values['BUTTONS'] or ', 0', SHIFT=values['SHIFT'] or ', nullptr')
+
+
 def player_loop_values(m, values):
     """A player's loop call (SDK 1.44) as its Player's last member, or nothing, which leaves the
     generated source of a player without it as it was. The members before it are written out
@@ -1879,6 +1931,17 @@ def player_saved_values(m, values):
              'static bool saved_load(void* s, const opxy::u8* in, opxy::u32 size) {\n'
              f'    return {namespace}::load(*static_cast<State*>(s), in, size);\n}}\n'
              f'static const opxy::platform::PlayerSaved player_saved = {{"{m.id}", &saved_save, &saved_load}};\n')
+    from .definitions import PROJECT_STATE_DEFAULT
+    big, extra = player_project_bytes(m) > PROJECT_STATE_DEFAULT, player_state_extra(m)
+    if big or extra:
+        # SDK 1.44: a room above the default or extra state: the service's buffers and the banks
+        # (players.hpp PlayerSavedMore), from the adapter's own (player_object.cpp.in).
+        table = table.replace('static const opxy::platform::PlayerSaved player_saved = {',
+                              'static const opxy::platform::PlayerSavedMore player_saved = {{', 1)
+        table = table.replace('&saved_load};\n', '&saved_load}, %s, %s};\n' % (
+            'project_room' if big else 'nullptr', '&state_extra_bank' if extra else 'nullptr'), 1)
+        return dict(SAVED_TABLE=table, SAVED=', &player_saved.saved', BUTTONS=values['BUTTONS'] or ', 0',
+                    SHIFT=values['SHIFT'] or ', nullptr')
     return dict(SAVED_TABLE=table, SAVED=', &player_saved', BUTTONS=values['BUTTONS'] or ', 0',
                 SHIFT=values['SHIFT'] or ', nullptr')
 

@@ -1358,10 +1358,11 @@ never sounds. A note on a pad with nothing sounding starts at once.
 ### The drum-kit controls
 
 From SDK 1.23 a kit without `padMix` may ask for each of three controls of a
-key's own, each `0` or `1` in `resources` (omitted means 0). A kit declaring
+key's own, each `0` or `1` in `resources` (omitted means 0), and from SDK 1.44
+for a fourth, the track's own `trackEnvelope` (below). A kit declaring
 none of them builds and plays exactly as before, and a build without such a
-kit compiles the SDK's code as before. They play on keys the kit has marked as
-its own (any edit, scramble, reset or kit preset marks a key): a key never
+kit compiles the SDK's code as before. The three per-key controls play on keys
+the kit has marked as its own (any edit, scramble, reset or kit preset marks a key): a key never
 marked plays at 0 dB, with no random and the kit's default amp envelope,
 whatever stock left in its record. The first time the kit marks a key it sets
 the key's volume to 0 dB and its random to none, so it sounds as it did. A key
@@ -1387,9 +1388,10 @@ they are set on Shift.
   the note, after the track's offsets, clamped to 0..127. It is stock Drumline's
   per-pad random: saved with the pad and carried by presets as the region's
   `random`. The generator is the SDK's own and runs on the audio side only.
-- **`ampEnvelope`**: M2 shows the drum sampler's amp page for the kit (start,
-  attack, hold, decay), and each key keeps its own four values: selecting a key
-  puts its values on the page, and turning M2 stores them to that key alone.
+- **`ampEnvelope`** (not with `trackEnvelope`): M2 shows the drum sampler's amp
+  page for the kit (start, attack, hold, decay), and each key keeps its own four
+  values: selecting a key puts its values on the page, and turning M2 stores
+  them to that key alone.
   The adapter shapes each note with them after stock's gain, as stock's drum
   sampler shapes a sample: the attack is a linear fade-in by stock's own step
   table (0 starts at full); the hold is when the fade-out begins, hold × 2 s
@@ -1406,13 +1408,39 @@ they are set on Shift.
   set `presetDefaults.amp.decay` to 0 for an instant attack. A
   note takes its key's values when it first renders; step locks and modulation
   of the amp words do not reach it.
+- **`trackEnvelope`** (SDK 1.44, not with `ampEnvelope`): M2 shows the synth
+  ADSR page for the kit instead of the drum sampler's, with a synth's tabs, and its four
+  values (attack, decay, sustain, release; track words 8..11) shape every note
+  of the track after stock's gain, on stock's synth curves: the attack rises by
+  stock's attack step table, the decay falls toward the sustain level, and a
+  note-off releases from any stage; a note released to silence, or held at a
+  sustain at or near 0 once it gets there, is freed. Nothing is kept per key;
+  the values are the track's and saved with the project. Presets should carry
+  them and steps lock them as a synth's; neither is checked on the device yet.
+  As on a synth, a larger release is a shorter one, except that at its lowest
+  setting (the page's longest; stored values 0 to 255) a note-off does nothing and the hit plays out;
+  the note-off stays pending, so a release raised later (by hand, a step lock
+  or the LFO) releases the note then. Envelope copy and paste on the page may
+  still treat the kit's envelope as a drum's (not yet checked). At an attack of 0, a
+  full sustain and a release of 0 (`presetDefaults.amp`: `attack` 0, `sustain`
+  32767, `release` 0) every note plays exactly as without the envelope. Such a
+  kit names its init preset's release in `presetDefaults.amp.release` (the
+  shared template's 32767 is the page's shortest and would cut every hit at
+  note-off); 0 lets each hit play out, and the SDK warns about a kit preset of
+  its own at 32767. Shift + M2 stays the filter envelope. A kit that adds
+  `trackEnvelope` reads the amp words its projects and presets already hold as
+  attack, decay, sustain and release: a project saved from the shared template
+  holds 32767 in the fourth word, which now cuts every hit at note-off until
+  M2's release is turned fully down.
 
 The display's `Input::choices` holds the third and fourth Shift choices at
 all times: a `padVolume` kit's volume as dB + 30 (0..50, 30 is 0 dB) and a
 `padRandom` kit's random in percent ([display](display.md#shift-and-a-drum-kits-machine-sdk-18)).
 For a kit with `padRandom` or `ampEnvelope`, `finished` is not asked for a voice
 that has not rendered its note yet. The profiling workload plays such a kit's
-keys with a 6 dB boost (`padVolume`), no random and the kit's amp defaults.
+keys with a 6 dB boost (`padVolume`), no random and the kit's amp defaults; a
+`trackEnvelope` kit's with a half sustain and release 0, so every note holds on
+the envelope's shaped path.
 The browser preview shows the Shift choices of a key it has not set up (0 dB,
 no random) and plays neither the volume, the random nor the envelope.
 
@@ -1588,7 +1616,8 @@ means 0. Callbacks are functions in the machine's namespace.
 | `padMix` | 0 or 1; drum kits, SDK 1.10 | Shift: the model, choke group and each key's stock pan and level; on the second row the key's pad controls and its own FX I and FX II sends; a held step locks pan, level, pad controls and sends per hit ([drum kits](#synthesis-drum-kits)) | |
 | `padVolume` | 0 or 1; drum kits without `padMix`, SDK 1.23 | Shift's third encoder sets each key's volume, -30..+20 dB, which its notes play at ([drum-kit controls](#the-drum-kit-controls)) | |
 | `padRandom` | 0 or 1; drum kits without `padMix`, SDK 1.23 | Shift's fourth encoder sets each key's random, which moves each hit's controls by up to ±32 steps ([drum-kit controls](#the-drum-kit-controls)) | |
-| `ampEnvelope` | 0 or 1; drum kits without `padMix`, SDK 1.23 | M2's start, attack, hold and decay kept per key and shaping each note, fading on note-off ([drum-kit controls](#the-drum-kit-controls)) | |
+| `ampEnvelope` | 0 or 1; drum kits without `padMix`, SDK 1.23; not with `trackEnvelope` | M2's start, attack, hold and decay kept per key and shaping each note, fading on note-off ([drum-kit controls](#the-drum-kit-controls)) | |
+| `trackEnvelope` | 0 or 1; drum kits without `padMix`, SDK 1.44; not with `ampEnvelope`; needs `presetDefaults.amp.release` | M2 is the synth ADSR page, the track's amp envelope on every note ([drum-kit controls](#the-drum-kit-controls)) | |
 | `parameterEdit` | 0 or 1; drum kits, SDK 1.21 | A turn of an available control (below the model's count and named), without Shift and with no step held, asks the kit for the control's next stored value instead of moving it one unit a detent ([drum kits](#synthesis-drum-kits)) | `edit_parameter` |
 | `modelEdit` | 0 or 1; drum kits, SDK 1.25; not with `parameterEdit` | The same turns ask the kit for the key's next model and value, so one encoder can run through every model ([drum kits](#synthesis-drum-kits)) | `edit_model_parameter` |
 | `trackInstrument` | 0 or 1; note players, SDK 1.31 | `Controls.instrument`: the kind of instrument the player's track holds ([track instrument](#a-players-track-instrument-sdk-131)) | |
@@ -1597,8 +1626,11 @@ means 0. Callbacks are functions in the machine's namespace.
 | `saveShift` | 0 or 1; note players with a shift row and one page, SDK 1.38 | The shift row is parameter words 4..7, saved with the pattern ([lifecycle](#a-players-lifecycle-sdk-138)) | |
 | `shiftButtons` | A list of `"minus"` and `"plus"`, each once; note players, SDK 1.39 | Shift + those buttons on the player's page count in `Controls.shift_presses` and never reach stock ([Shift buttons](#a-players-shift-buttons-sdk-139)) | |
 | `projectState` | 0 or 1; note players declaring `lifecycle`, SDK 1.41 | The player on each instrument track keeps up to 1024 bytes of its own with the project ([project state](#a-players-project-state-sdk-141)) | `save`, `load` |
+| `projectStateBytes` | 1 to 4096; note players declaring `projectState`, SDK 1.44 | The most the player's `save` may write, in place of 1024 ([project state](#more-room)) | |
+| `stateExtraBytes` | 1 to 4096; note players declaring `projectState`, SDK 1.44 | The SDK keeps that many more bytes for the player on each instrument track, beside `State` ([extra state](#extra-state)) | `opxy::player::state_extra` |
 | `patternLoop` | 0 or 1; note players declaring `lifecycle`, SDK 1.44 | The player hears of each new pass through its track's pattern and each transport start ([pattern loop](#a-players-pattern-loop-sdk-144)) | `loop` |
 | `runAfterReset` | 0 or 1; note players declaring `lifecycle` and defining `running`, SDK 1.44 | Stock's reset and all-notes-off do not stop the player stepping: `running` alone decides while the player stays on in the track's pattern ([lifecycle](#a-players-lifecycle-sdk-138)) | `running` |
+| `encoderTurns` | 0 or 1; note players, SDK 1.44 | `Controls.turns` and `Controls.turned`: wrapping detent counts of the page's turns without Shift (with Shift too on a player without a shift row), which never stop at a control's ends; `turns_only` keeps chosen encoders from editing their controls ([encoder turns](#a-players-encoder-turns-sdk-144)) | `turns_only` |
 | `globalState` | 0 or 1; note players declaring `projectState`, SDK 1.44 | The player keeps up to 2048 device-wide bytes in user storage, the same on every track and in every project ([global state](#a-players-global-state-sdk-144)) | `save_global`, `load_global` |
 | `padSettings` | 0 or 1; drum sampler base | The SDK saves 18 machine-defined bits with each pad | `sample_defaults`, `sample_assign` |
 | `drumControls` | 0 or 1; needs `padSettings` | The drum page's machine encoders and panel | `drum_control`, `drum_panel` |
@@ -1873,8 +1905,8 @@ bool load(State& state, const u8* in, u32 size);
   every player did before.
 - **Format.** The bytes are the player's own: put a version byte first if the
   layout may change, and have `load` refuse what it cannot read. Keep only what
-  must survive (a sequence, a drawing, settings), packed, within 1024 bytes;
-  `State` itself may be larger.
+  must survive (a sequence, a drawing, settings), packed, within 1024 bytes
+  (or the room declared below); `State` itself may be larger.
 - **Threads.** `save` runs where stock saves, on the GUI, while the player keeps
   running on the sequencer, on a copy of `State` that no change overlapped:
   every SDK entry that may change a declaring player's `State` (press, release,
@@ -1885,6 +1917,74 @@ bool load(State& state, const u8* in, u32 size);
   up) or another player took the track, the track keeps the bytes last saved or
   loaded for that player there, or is left out when there are none; never a
   half-changed copy. `load` runs on the sequencer, in the build.
+
+##### More room
+
+A player declares the most its packed bytes can need,
+`"projectStateBytes": n` (1 to 4096, with `projectState`; `"sdk": "1.44"` or
+later), when that is more than 1024, or less, to leave room for other players. Its `save` then gets `capacity` n, and the SDK keeps and gives back up to
+n bytes for it, in `tracks` and in kept copies; every other player in the build
+is still given, and read back, 1024. Size the declaration from the player's
+proven worst case, so `save` never has to leave anything out. A player declaring
+more than 1024 brings the service's buffers for it in its own object: each track's
+bytes, its save's output, the kept copy being read and each track's staged kept
+copy, about 18 times its room (67 KiB at 3728). That memory counts as the player's
+own, in the builder's and the site's figures for it, and only a build with the
+player has it; the service itself keeps its 1024-byte buffers. The companion
+reserves that player's tracks at its room, so `open-xy.locks` and kept copies get
+what is left ([companion](projects.md#open-xyplayers)).
+
+A project load stages each track's kept copies before installing them, in 5,024
+bytes of the track's slot. Each copy takes 44 bytes plus its bytes rounded up to 4;
+a copy that did not fit would be left out whole, and that player's state on the
+track lost. So a build refuses a collection whose `projectState` players at rooms
+up to 1024, each counted at its room (1024 unless declared), need more than 5,024
+bytes together; a player with more stages its own in its own buffers. For example,
+four players at 1024 and two declaring 3 and 4 bytes need 4,368, which fits; five
+at 1024 and the two small ones need 5,436, which is refused. A player whose bytes
+are always few declares that, so the others keep their room. A
+project saved with more than 1024 bytes for a player opens with that player
+zeroed in a build that does not declare the room. Without such a player the
+service is compiled as before, byte for byte.
+
+The `player_project` object is shared: a collection has one. A sized player, or a
+player with [extra state](#extra-state), changes it for the whole collection: it
+lists each such player's ID and room, and finds a listed player's buffers and banks
+through that player's calls, so a selection without the player links as well. Its
+size is the default's, give or take that list. An [encrypted site bundle](catalog.md#encrypted-site-bundles)
+with a sized player seals only against a site without a `projectState` player,
+where the object is the bundle's to add. Against a site with one, `seal` refuses
+it, because the site's object would change. Adding a public `projectState`
+player to a site later means resealing every such bundle against the new site kit.
+
+##### Extra state
+
+`State` has at most 2048 bytes. A player that must keep more on a track, for
+example the edits of patterns it cannot fit in `State`, declares
+`"stateExtraBytes": n` (1 to 4096, with `projectState`; `"sdk": "1.44"` or later).
+The SDK then keeps n more bytes for it on each instrument track, and
+`opxy::player::state_extra(&state)` gives the ones that go with a `State`:
+
+```cpp
+// The track's: for the live State, a kept copy of it, and the State a project load fills.
+// For the State save runs on (the SDK's copy), the copy of the track's bytes taken with it.
+u8* more = opxy::player::state_extra(&state);
+```
+
+They follow `State` wherever the SDK copies it: a project save copies the track's
+bytes beside its copy of `State`, inside the same unchanged writing count, so
+`save` sees both as they were together; a kept copy keeps its track's. They are
+not zeroed with `State`: a zeroed `State` (a new build, a failed `load`) must
+mean they hold nothing, so keep in `State` whether they hold anything, for
+example an ID written in both (a `State` copied to another track then finds
+bytes that are not its own). On a host (the player's tests and page preview)
+each `State` address has its own bytes, zeroed at first use, and
+`opxy::player::state_extra_copy(&to, &from)` gives a copy the original's. Size
+the project room so `save` can write all of `State` and the extra bytes that matter.
+The player's units compile with `OPXY_PLAYER_STATE_EXTRA`; its own object keeps
+nine banks of n bytes (one a track and the save's copy), counted as its memory, and
+the shared `player_project` object lists the player, so the same sharing applies as
+for [more room](#more-room). Every other player, and its units, is unchanged.
 
 The SDK links the `player_project` service only with a declaring player
 ([firmware](abi-1.2.1.md#players-project-state)); every other player, and
@@ -1953,6 +2053,78 @@ void load_global(State& state, const u8* in, u32 size);
 The service keeps about 10.5 KiB of RAM for one declaring player (two copies of
 the bytes, a `State` copy and an output buffer), 4 KiB more for a second; a
 build holds at most two.
+
+#### A player's encoder turns (SDK 1.44)
+
+A control word stops at its ends: an enum's at its first and last choice,
+any other mapping at 0 and 1. A player that reads turns as movement (a jog, a
+crank, a cursor, a pen) from the change in a word therefore stops seeing turns
+in one direction once the word reaches that end, however far the thing it moves
+still has to go. A player declaring `"resources": {"encoderTurns": 1}` (`"sdk":
+"1.44"` or later) gets `Controls.turns[row + k]` instead: the signed detents of
+every turn of encoder k without Shift on its page (every turn, on a player
+without a shift row), summed and wrapping, where
+`row` is 0 on the first page and 4 on the second (as `shift_turns` for Shift +
+turns). The encoder still edits its control as before; the count moves with
+every detent whatever the control does, including an absent slot's encoder.
+
+`Controls.turned[row + k]` is what most players want: the detents since the
+counts the player was last handed in a `press` or an `update` (`update` only
+where the player defines one; the first `update` of a drain, after which the
+rest of that drain see 0, so each detent arrives once): the 16-bit difference of the
+counts, right for up to 32767 detents either way between two takes (more wraps). Act on
+it in each of them and keep nothing in `State`:
+
+```cpp
+if (const i32 detents = controls.turned[0]) jog(state, detents);
+```
+
+The SDK keeps that mark beside `State`, outside it, so nothing that changes
+`State` changes it: a Stop or all-notes-off (the player's `reset`, or the SDK
+zeroing a `State` without one), a lifecycle restore, a project's saved bytes.
+Every build of the player (chosen, a project loading, and with
+[`lifecycle`](#a-players-lifecycle-sdk-138) a build that restores `State`)
+starts the counts and the mark from zero, so a build is never a turn, and a
+turn after a Stop always arrives. `display` gets the turns not yet taken in
+`turned` and takes none, so a page can show them ahead of the sequencer. A
+player that ignores `turned` in a `press` (or an `update`) loses those detents:
+the next one counts from there. The counts and the mark are not saved; a player
+that keeps its own copy of `turns` must not save it either (the next build
+starts from zero), and should clamp a difference, since a count can move far
+while the player does not read it.
+
+An encoder that should only count for a while (a jog that must not drag the
+control it shares with a setting) is kept from editing its control by an
+optional `u32 turns_only(const State&, const Controls&)` (or
+`u32 turns_only(const State&)`) in the player's namespace: bit `row + k` set, a
+turn of encoder k without Shift (or with it, on a player without a shift row) is
+counted and edits nothing; the word, and the
+pattern that stores it, stay as they were. The GUI asks it on every such turn,
+before the next tick has run, reading `State` as the sequencer may be changing
+it, so answer from a single field. The `Controls` it is handed are the ones that
+tick will read: a Shift-row turn made since the last tick is already in
+`shift_value` (and this turn's detents in `turns`), so a mode the player enters
+from its Shift row on that tick can answer from the control rather than from
+`State`, which has not seen it yet. A turn of such an encoder edits nothing
+whether or not it carries detents (a continuous control's editor moves its word
+on motion alone). The SDK calls whatever `turns_only(state, controls)` finds
+through `State`'s namespace, else whatever `turns_only(state)` finds, returning a
+value convertible to `u32`; one it cannot call either way (another namespace,
+other parameters) is never asked, as if there were none, and every turn edits
+its control.
+They arrive like the other controls; with [`controlUpdates`](#a-players-lifecycle-sdk-138) a turn drains `update` at the
+next tick even when its word did not move.
+
+`turns` follows `shift_presses` where the player declares
+[`shiftButtons`](#a-players-shift-buttons-sdk-139), else `clicks` or
+`instrument`, followed by `turned`, the last member of `Controls`. They exist only for a player
+declaring `encoderTurns`: the SDK compiles that player's own code (and its
+preview and page check) with it. The SDK's turn entry counts the turns for
+every player (beside `State`, after the input,
+[firmware](abi-1.2.1.md#note-players)), so the declaration links nothing; every
+other player keeps its `Controls` and its code exactly as without it.
+
+Not verified on a device: none of it has run on an OP-XY.
 
 ## Effect pages and shift rows
 
@@ -2144,14 +2316,14 @@ names the stock file and asks for a rename. An extension's artwork file in
 | Field | Contract |
 | --- | --- |
 | `schema` | 1 |
-| `sdk` | The SDK version the machine targets, `"<major>.<minor>"`. This SDK is 1.43 and builds 1.0 to 1.43 machines (1.40 is unused: the numbering skips it). From 1.19, a synth whose voice pool exceeds 128 KiB keeps its voices on the [heap](#memory-and-limits) |
+| `sdk` | The SDK version the machine targets, `"<major>.<minor>"`. This SDK is 1.44 and builds 1.0 to 1.44 machines (1.40 is unused: the numbering skips it). From 1.19, a synth whose voice pool exceeds 128 KiB keeps its voices on the [heap](#memory-and-limits) |
 | `kind` | `synth`, `drum`, `sample`, `effect` or `player` |
 | `description` | Plain text of at most 160 characters, shown by the builder and preview |
 | `title` | Optional (SDK 1.32): the machine's name in the builder, 1 to 40 printable characters with no surrounding spaces, where it should differ from the name the OP-XY shows (`definition.json` `name`). The builder lists and searches it, and its details name what the OP-XY shows. Without it the builder shows `name` |
 | `base` | Sample engines only, and required for them: the stock sampler it forks, `"sampler"` or `"drumSampler"` ([sample engines](#sample-engines)) |
 | `sources`, `includes` | Optional extra translation units and include folders inside the machine folder; synths only, since the native plan compiles one source for the other kinds |
 | `icon` | Optional builder glyph: SVG path data in a 46 × 48 box, drawn as a stroke. The kind's glyph is used otherwise |
-| `presetDefaults` | Optional `{"amp": {...}, "volume": n}` overriding generated factory preset values: the envelope's `attack`, `decay`, `release` and `sustain`, and the track `volume` (16384 by default; 32767 is full), each 0..32767. It does not rewrite existing projects or presets |
+| `presetDefaults` | Optional `{"amp": {...}, "volume": n}` overriding generated factory preset values: the envelope's `attack`, `decay`, `release` and `sustain`, and the track `volume` (16384 by default; 32767 is full), each 0..32767. It does not rewrite existing projects or presets. A drum kit declaring `trackEnvelope` must set `amp.release` |
 | `presets` | Optional folder inside the machine folder holding the machine's own [presets](#presets); `sdk` 1.3, instruments only |
 | `samples` | Optional folder inside the machine folder holding a sample engine's own [samples](#own-samples), which its presets load; `sdk` 1.10, sample engines forking the sampler |
 | `graphics` | Optional `{"grayscale": "panel.grayscale.svg.fragment"}` for developer-authored [grayscale artwork](display.md#grayscale-artwork): a synth's (`sdk` 1.5), or an effect's that draws its own page (`sdk` 1.7) |
@@ -2592,7 +2764,8 @@ once per sequencer tick whether it holds one, playing or stopped. With
 and with `lifecycle` not running), the SDK drains `update` before answering
 whenever the controls it reads (`value`, `shift_value`, `shift_turns`,
 `clicks` and, with [Shift buttons](#a-players-shift-buttons-sdk-139),
-`shift_presses`) differ from those the last drain read, and once after the player is
+`shift_presses`, with [encoder turns](#a-players-encoder-turns-sdk-144), any
+turn) differ from those the last drain read, and once after the player is
 built, before any turn. With no record held an update can release nothing, so
 such a drain only reads; a player stock steps keeps draining right before each
 step, as without the option. No step is added and no tone moves: stock's clock,

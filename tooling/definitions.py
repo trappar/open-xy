@@ -145,12 +145,18 @@ TRACK_STAGE_OPTIONS = ('audio',)
 # asked for on its own, for a kit without padMix: padVolume, each key's level, -30..+20 dB,
 # on Shift's third encoder (with modelGroups in place of the choke group); padRandom, each
 # key's random, which moves its controls on every hit, on Shift's fourth; ampEnvelope, M2's
-# start, attack, hold and decay kept per key and played by the adapter.
-DRUM_KIT_CONTROLS = ('padVolume', 'padRandom', 'ampEnvelope')
+# start, attack, hold and decay kept per key and played by the adapter; trackEnvelope (SDK 1.44,
+# TRACK_ENVELOPE_SDK; not with ampEnvelope), M2 as the synth ADSR page, the track's amp envelope
+# on every voice.
+DRUM_KIT_CONTROLS = ('padVolume', 'padRandom', 'ampEnvelope', 'trackEnvelope')
 # The SDK of the drum-kit controls and of a kit screen's selected key. A renumber changes
 # this line, the 1.23 line of SDK_VERSION's history (tooling/machines.py) and the "1.23" text in the
 # docs and fixtures.
 KIT_CONTROLS_SDK = (1, 23)
+# SDK 1.44: trackEnvelope, the drum-kit control added after the others (above). A renumber
+# changes this line, the 1.44 line of SDK_VERSION's history (tooling/machines.py) and the
+# "SDK 1.44" text of its docs (docs/api.md) and tests (tests/test_drum_kit_controls.py).
+TRACK_ENVELOPE_SDK = (1, 44)
 # SDK 1.25: a note player's Controls.instrument (the kind of instrument its track holds); and
 # modelEdit, 0 or 1, for a drum kit whose value editor
 # (edit_model_parameter) may move the key to another model, as one dial over every model.
@@ -202,8 +208,32 @@ PLAYER_LOOP_SDK = (1, 44)
 # SDK 1.44 too: runAfterReset, 0 or 1, for a note player declaring lifecycle that defines
 # running(): stock's reset and all-notes-off do not stop it stepping while it stays on its
 # track (docs/api.md#a-players-lifecycle-sdk-138).
+# SDK 1.44 too: encoderTurns, 0 or 1, for a note player that reads Controls.turns, the wrapping
+# detent sums of its page's turns without Shift, which never stop at a control's ends
+# (docs/api.md#a-players-encoder-turns-sdk-144).
+PLAYER_TURNS_SDK = (1, 44)
+# SDK 1.44 too: projectStateBytes, for a note player declaring projectState: the most its save
+# may write, 1 to PROJECT_STATE_MOST, in place of the default opxy::player::project_state_bytes
+# (1024). Only that player's capacity and the player_project service of a build with it change
+# (tooling/native.py project_state_sizes); every other player gets 1024 as before
+# (docs/api.md#a-players-project-state-sdk-141).
+PROJECT_STATE_DEFAULT = 1024
+PROJECT_STATE_MOST = 4096
+# SDK 1.44 too: stateExtraBytes, 1 to STATE_EXTRA_MOST, for a note player declaring projectState
+# whose State cannot hold all it keeps: the SDK keeps that many more bytes for it on each
+# instrument track, beside State, which opxy::player::state_extra(&state) gives (player.hpp). They
+# go where State goes: the player's save on the SDK's copy of State sees the copy's, a kept copy's
+# and a restored State's are the track's (docs/api.md#extra-state).
+STATE_EXTRA_MOST = 4096
+# What a project load stages each track's kept copies in (player_lifecycle.cpp kPoolOffset to the
+# slot's end, held there by a static_assert), and what each copy takes besides its bytes
+# (player_project.cpp KeptRecord; the bytes rounded to 4). machines.check_kept_room holds every
+# collection's projectState players at rooms up to the default, at their rooms, within it; a
+# player with more stages its own in its own memory.
+KEPT_POOL_BYTES = 5024
+KEPT_RECORD_BYTES = 44
 PLAYER_OPTIONS = ('trackInstrument', *PLAYER_LIFECYCLE_OPTIONS, 'shiftButtons', 'projectState', 'patternLoop',
-                  'globalState', 'runAfterReset')
+                  'globalState', 'runAfterReset', 'encoderTurns', 'projectStateBytes', 'stateExtraBytes')
 DRUM_OPTIONS = ('modelGroups', 'chokeSameKey', 'padMix', 'padControls', 'parameterEdit', 'modelEdit',
                 *DRUM_KIT_CONTROLS)
 # SDK 1.30: deviceIdentity, 0 or 1, for a machine of any kind that reads the device identity
@@ -316,11 +346,22 @@ def validate_definition(value, kind):
         require(resources.get('projectState', 0) in (0, 1), 'projectState must be 0 or 1')
         require(not resources.get('projectState') or resources.get('lifecycle') == 1,
                 'projectState needs lifecycle: the project\'s bytes reach the player when it is built for the project')
+        if 'projectStateBytes' in resources:
+            require(1 <= resources['projectStateBytes'] <= PROJECT_STATE_MOST,
+                    'projectStateBytes must be 1 to %d' % PROJECT_STATE_MOST)
+            require(resources.get('projectState') == 1,
+                    'projectStateBytes needs projectState: it is the room of the bytes save writes')
+        if 'stateExtraBytes' in resources:
+            require(1 <= resources['stateExtraBytes'] <= STATE_EXTRA_MOST,
+                    'stateExtraBytes must be 1 to %d' % STATE_EXTRA_MOST)
+            require(resources.get('projectState') == 1,
+                    'stateExtraBytes needs projectState: the extra bytes are saved through save and load')
         require(resources.get('patternLoop', 0) in (0, 1), 'patternLoop must be 0 or 1')
         require(resources.get('runAfterReset', 0) in (0, 1), 'runAfterReset must be 0 or 1')
         require(not resources.get('runAfterReset') or resources.get('lifecycle') == 1,
                 'runAfterReset needs lifecycle: running() decides whether the player keeps stepping')
         require(resources.get('globalState', 0) in (0, 1), 'globalState must be 0 or 1')
+        require(resources.get('encoderTurns', 0) in (0, 1), 'encoderTurns must be 0 or 1')
         require(not resources.get('globalState') or resources.get('projectState') == 1,
                 'globalState needs projectState: the device-wide bytes are copied as the project\'s are')
         require(not resources.get('patternLoop') or resources.get('lifecycle') == 1,
@@ -417,7 +458,10 @@ def validate_definition(value, kind):
         # padMix's Shift row already holds each key's level and its pad word the kit's pad
         # controls and sends: the drum-kit controls are for a kit without it.
         require(not (resources.get('padMix', 0) and any(resources.get(k, 0) for k in DRUM_KIT_CONTROLS)),
-                'padVolume, padRandom and ampEnvelope are for a kit without padMix')
+                'padVolume, padRandom, ampEnvelope and trackEnvelope are for a kit without padMix')
+        # Both are M2: the drum page's per-key values or the synth page's track envelope.
+        require(not (resources.get('ampEnvelope', 0) and resources.get('trackEnvelope', 0)),
+                'ampEnvelope and trackEnvelope are both M2: declare one')
         if 'modelGroups' in resources:
             groups = resources['modelGroups']
             require(isinstance(groups, list) and 2 <= len(groups) <= 16, 'modelGroups lists 2..16 groups')

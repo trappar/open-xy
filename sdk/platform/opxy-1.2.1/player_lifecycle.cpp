@@ -64,8 +64,9 @@ const u32 kSetParameter = 0x8d586474;  // (track, slot, word): live parameter an
 const u32 kContinue = 0xffffffffu;
 const u32 kPlayerSlots = 16;           // one per track
 // players.cpp's layout of a track's slot: the stock object below 0x480, State at
-// 0x800, the input after it; then the lifecycle words and, from 0x1100, one kept
-// copy of State and input per owned type (6..31, the profile's player range).
+// 0x800, the input after it, the turn counts (PlayerTurns, 0x1048..0x107c, SDK 1.44);
+// then the lifecycle words (0x1080..0x10fc) and, from 0x1100, one kept copy of State
+// and input per owned type (6..31, the profile's player range; the counts are not kept).
 const u32 kStateOffset = 0x800;
 const u32 kInputEnd = kStateOffset + opxy::player::state_bytes + sizeof(PlayerInput);
 static_assert(kInputEnd <= kPlayerLifeOffset, "Player lifecycle words overlap the input");
@@ -98,6 +99,8 @@ const u32 kSlotBase = 0x84efc7a8;
 char* slot_base(u32 track) { return stock<char>(kSlotBase + (track << 16)); }
 const u32 kPoolOffset = kKeptOffset + kOwnedTypes * kKeptStride;
 static_assert(kPoolOffset <= 0x10000 && (kPoolOffset & 3) == 0, "No room for a project's copies past the kept ones");
+// What tooling/definitions.py KEPT_POOL_BYTES holds every collection's projectState players within.
+static_assert(0x10000 - kPoolOffset == 5024, "tooling/definitions.py KEPT_POOL_BYTES");
 
 bool keepable(u32 track, u32 type) {
     return track < kPlayerSlots && type >= kFirstOwned && type - kFirstOwned < kOwnedTypes;
@@ -205,6 +208,7 @@ void* sdk_life_build(u32 track, u32 type, u32 flag) {
     life->quiet = 0;
     life->seen = 0;
     life->global_seen = 0;  // globalState: the stored bytes again (player_global.cpp)
+    life->turns_seen = 0;   // encoderTurns: the build zeroed the turn counts' events (players.cpp)
     if (keepable(track, type) && (kept[track] >> (type - kFirstOwned) & 1)) {
         __builtin_memcpy(player_state(object), kept_area(object, type), opxy::player::state_bytes);
         __builtin_memcpy(const_cast<PlayerInput*>(player_input(object)),
