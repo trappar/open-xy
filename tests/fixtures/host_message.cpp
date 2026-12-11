@@ -80,7 +80,7 @@ const CheckpointBackend& extension_checkpoint_backend() {
 Address host_stock_address(Address address) {
     switch (address) {
         case hostmessage::kDispatch: return reinterpret_cast<Address>(fake_dispatch);
-        case hostmessage::kSend: return reinterpret_cast<Address>(fake_send);
+        case 0x11a00cbcu: return reinterpret_cast<Address>(fake_send);
         case hostmessage::kDrawing: return reinterpret_cast<Address>(drawing);
         case hostmessage::kBuffers: return reinterpret_cast<Address>(buffers);
         case hostmessage::kBuffers + 4: return reinterpret_cast<Address>(buffers + 4);

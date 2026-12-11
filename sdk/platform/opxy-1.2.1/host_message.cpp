@@ -14,7 +14,6 @@ void sdk_extensions_host_message(opxy::u32 handler, const unsigned char* frame)
 namespace opxy { namespace platform {
 namespace hostmessage {
 const u32 kDispatch = 0x8d5aeb58;   // (handler, frame): the common command dispatcher
-const u32 kSend = 0x11a00cbc;       // (link, frame): numbers and routes a frame and sends it on the link
 const u32 kLink = 4;                // the handler's link, as stock's own replies pass it
 // The display task (8c0b5888) draws each frame into the buffer it names at kDrawing, alternating
 // between the two at kBuffers, presents it, then clears kPending; a vsync callback (8c0b5994)
@@ -34,7 +33,8 @@ bool reply(u32 type, const void* payload, u32 bytes) {
     out.type = static_cast<u8>(type);
     out.bytes = static_cast<u8>(bytes);
     for (u32 i = 0; i < bytes; ++i) out.payload[i] = static_cast<const u8*>(payload)[i];
-    stock_whole<void(u32, Frame*), kSend>()(replying + kLink, &out);
+    // 0x11a00cbc(link, frame), in L1: numbers and routes a frame and sends it on the link.
+    stock_whole<void(u32, Frame*), 0x11a00cbcu>()(replying + kLink, &out);
     return true;
 }
 
