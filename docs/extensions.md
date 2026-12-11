@@ -166,7 +166,6 @@ only inside the callback:
   same buffer again two frames later.
 
 How stock handles these frames and where the screen is: [the firmware contract](abi-1.2.1.md#host-messages-and-the-screen).
-[opxy-dev](https://github.com/trappar/opxy-dev) uses both for screenshots.
 
 ### Subscribe to motion
 
