@@ -699,7 +699,7 @@ def encode_part(part):
 
 
 def encode_cont(files):
-    """CONT: {path below content/: bytes}, carried for the manager, never read by the runtime."""
+    """CONT: {path below content/: bytes}, for the manager; the runtime serves a sample engine's samples/ from it."""
     out = struct.pack('<I', len(files))
     for path, data in sorted(files.items()):
         raw = path.encode('utf-8')

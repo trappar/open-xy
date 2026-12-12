@@ -303,3 +303,24 @@ stock's FX page (21) with its catalog entry's default words. There is no GUI par
   an entry whose number is an effect slot's stays only while the slot can play (registered from a file that
   checked, or, read before the GUI role's slots, an enabled line whose file opens), logged
   `fx-list t= slot= effect= gui-loaded= admitted|refused`.
+
+## A sample engine from a file (feasibility)
+
+A sampler-based engine on the stock sampler's page (no pad settings, drum controls, slice timing, sample
+analysis or audio telemetry) can be loadable: its file is kind 3, its audio part's entries `factory`
+(index, track), `parameter_name` and `sample_engine` (`sample_voice.cpp.in`; the runtime gives the part its
+engine number before its factory can run), and its index line ends in `sample`:
+`<id> <engine> 2 on|off sample` ([open-xy#36](https://github.com/trappar/open-xy/issues/36)). Both roles
+register it as a sampler (record flag 1, stock's sampler page, no page of its own) and add its row to the
+sample table, whether or not its file loaded, so a track keeps it as a sampler and plays silence while it
+is absent. ABI 1.2 exports what the adapter imports (`sdk_sample_slice_preview`, `stock_audio_tempo`).
+
+- **Its samples.** They go into the file's CONT (`samples/<id>/<name>`), not into `content/`. A loadable build
+  hooks the WAV reader's file calls (sample_reader.cpp: fopen `8d4fda5c`, fread `8d4fd7a0`, `8d4fd7e2`,
+  `8d4fd80a`, fseek `8d4fd85a`, fclose `8d4fd898`, `8d4fd940`, `8d4fdac4`): a path
+  `.../content/samples/<id>/<name>` of a sample slot registered from a checked file opens that file at the
+  entry, behind a window (offset, bytes, position per open FILE, 8 at once), so stock's reader, its sample
+  cache and projects use the path unchanged; any other path goes to stock. Logged on both roles:
+  `sample-open t= path= served slot= <id> offset= bytes=` or `not a sample slot's`, with running totals.
+- **Not covered.** Stock's sample browser lists folders on disk, so a served sample is reachable by preset
+  or project, not by browsing; AIFF samples are not served.
