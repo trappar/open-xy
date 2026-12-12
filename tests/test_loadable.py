@@ -615,3 +615,30 @@ FOOTPRINTS = {'karplus': 80984, 'sift': 20561, 'acidline': 30604, 'macroosc': 24
 
 if __name__ == '__main__':
     unittest.main()
+
+
+from test_sample_services import HOST_CXX  # noqa: E402
+
+
+@unittest.skipUnless(HOST_CXX, 'No working host C++ compiler (set OPXY_TEST_HOST_CXX)')
+class RuntimeMultiplyTests(unittest.TestCase):
+    def test_the_runtime_multiply_is_the_low_64_bits_of_the_product(self):
+        # The export ___muldi3 is the runtime's own (sdk_muldi3), so the base needs no compiler archive.
+        template = (loadable.ROOT / "sdk/platform/opxy-1.2.1" / loadable.TEMPLATE).read_text(encoding='utf-8')
+        body = template.split('// BEGIN sdk_muldi3\n')[1].split('// END sdk_muldi3')[0]
+        values = [0, 1, 2, 0xffff, 0x10000, 0xffffffff, 0x100000000, 0x123456789abcdef0, 0xfedcba9876543210,
+                  0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff, 0x00000000deadbeef, 0xcafef00d00000000]
+        cases = [(a, b) for a in values for b in values]
+        main = ('#include <cstdio>\ntypedef unsigned int u32;\n' + body + 'int main() {\n' +
+                ''.join(f'    std::printf("%llu\\n", sdk_muldi3({a}ull, {b}ull));\n' for a, b in cases) + '}\n')
+        with tempfile.TemporaryDirectory() as temp:
+            source, program = Path(temp) / 'm.cpp', Path(temp) / 'm'
+            source.write_text(main, encoding='utf-8')
+            subprocess.run([HOST_CXX, '-O1', '-o', str(program), str(source)], check=True, capture_output=True)
+            out = subprocess.run([str(program)], check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual([int(x) for x in out], [a * b % 2 ** 64 for a, b in cases])
+
+    def test_the_export_table_binds_the_runtime_multiply(self):
+        self.assertEqual(loadable.EXPORT_SYMBOLS[loadable.EXPORT_NAMES.index('___muldi3')], 'sdk_muldi3')
+        self.assertTrue(all(symbol == name for name, symbol in zip(loadable.EXPORT_NAMES, loadable.EXPORT_SYMBOLS)
+                            if name != '___muldi3'))

@@ -31,6 +31,8 @@ TEMPLATE = 'loadable.cpp.in'
 EXPORTS = json.loads((ROOT / 'sdk/abi/exports.json').read_text(encoding='utf-8'))
 ABI_MAJOR, ABI_MINOR = EXPORTS['abi']
 EXPORT_NAMES = tuple(EXPORTS['exports'])
+# The base symbol each export binds: its own name, or the runtime's definition of it.
+EXPORT_SYMBOLS = tuple(EXPORTS['defined_by'].get(name, name) for name in EXPORT_NAMES)
 MAGIC, STANDARD, DEVICE = b'XYMD', 3, b'OPXY'
 KIND_SYNTH = 1
 STOCK_OS = 0x00010201  # the one stock OS a part built here may call (draft 1 implementation choice)
@@ -77,7 +79,7 @@ LABEL = 16
 PARAMETER = struct.Struct('<16sBBBBHH')  # label next steps lfo flags first-choice choices
 CONTINUOUS, ABSENT, ENUM = 1, 2, 4  # parameter flags
 REQUIRED = (b'IDNT', b'DESC', b'REQS', b'AUDP')
-MAX_SECTIONS, MAX_REQUESTS = 16, 4
+MAX_SECTIONS, MAX_REQUESTS, ROLE_REQUESTS = 16, 8, 4  # requests in all, and a role's
 WORD, LOW, HIGH, CALL = 1, 2, 3, 4  # fix-up kinds
 BASE_PART, BASE_IMPORT, BASE_REQUEST, BASE_ABSOLUTE = 0, 1, 2, 3
 ROLE_AUDIO, ROLE_GUI = 1, 2
@@ -222,13 +224,38 @@ def check_machines(machines):
         require(reason is None, f'{m.id}: cannot be loadable: {reason}')
 
 
+def gui_objects(directory, units, m):
+    """A loadable machine's GUI part, in link order: its display unit, then each of its own
+    source objects that defines something the part imports, until none does. Built in,
+    the display shares one image with the engine on each role: weave's display runs the
+    engine to draw it, butterfly's reads its tables (in its voice unit, which holds its
+    sources). The GUI role gets its own copy, as each role has of a built-in machine."""
+    from .runtime import symbols
+    mine = [(name, step) for name, owner, step in units if owner is m]
+    chosen = [name for name, step in mine if is_gui_part(m, step)]
+    pool = [name for name, step in mine if is_body(m, step)]
+    if not chosen:
+        return []
+    table = {name: symbols((Path(directory) / name).read_bytes()) for name in chosen + pool}
+    defined = set().union(*(table[name][0] for name in chosen))
+    wanted = set().union(*(table[name][1] for name in chosen))
+    while True:
+        more = [name for name in pool if name not in chosen and table[name][0] & (wanted - defined)]
+        if not more:
+            return [name for name, _step in mine if name in chosen + more]
+        for name in more:
+            chosen.append(name)
+            defined |= table[name][0]
+            wanted |= table[name][1]
+
+
 def rooms(directory, units, object_memory, which=is_body):
     """Each loadable machine's room (bytes, whole cache lines): what its part's objects
-    (`which`: the audio part's, or is_gui_part) place in memory, request blocks included,
-    with slack for section alignment."""
+    (`which(m, step, name)`: the audio part's, or its GUI part's) place in memory, request
+    blocks included, with slack for section alignment."""
     sizes = {}
     for name, m, step in units:
-        if which(m, step):
+        if which(m, step, name) if which is not is_body else which(m, step):
             initialized, state = object_memory((Path(directory) / name).read_bytes())
             sizes[m.id] = sizes.get(m.id, 0) + initialized + state + SLACK
     return {id: -(-size // LINE) * LINE for id, size in sizes.items()}
@@ -254,7 +281,7 @@ def generate(directory, machines, root, preload=False, disagree=None, l2=False):
     require(type(preload) is bool and type(l2) is bool, 'Preload and l2 must be booleans')
     require(disagree is None or isinstance(disagree, str) and ID.fullmatch(disagree), 'Invalid machine ID to disagree on')
     folder = folder_of(root)
-    declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_NAMES)]
+    declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_SYMBOLS)]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
                   STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1,
@@ -295,7 +322,10 @@ def link_at(directory, tools, execute, name, objects, symbols_elf, address, room
     script.write_text(SCRIPT.format(address=address, room=room), encoding='utf-8')
     elf = directory / f'{stem}{".q" if keep_relocations else ""}.elf'
     execute([tools['ld'], *(['-q'] if keep_relocations else []), '-T', script, f'-Map={elf}.map',
-             '--just-symbols', symbols_elf, '-o', elf, *(Path(o) for o in objects)])
+             '--just-symbols', symbols_elf, '-o', elf,
+             # An export the runtime defines itself under another name (sdk/abi/exports.json defined_by).
+             *(f'--defsym={name}={symbol}' for name, symbol in zip(EXPORT_NAMES, EXPORT_SYMBOLS) if name != symbol),
+             *(Path(o) for o in objects)])
     return elf
 
 
@@ -777,6 +807,8 @@ def checked(data, at, end, line_id, crc_checked=True, copy_room=True):
                 bytes_ >= 1 << 28:
             raise Refused(12)
         blocks.append((role, purpose, bytes_, alignment))
+        if sum(1 for b in blocks if b[0] == role) > ROLE_REQUESTS:
+            raise Refused(12)
     return dict(sections=found, limit=limit, stock_os=stock_os, name=name.decode('ascii'), desc=desc, requests=blocks)
 
 
@@ -1012,7 +1044,9 @@ def pack_machine(m, part, gui=None, l2=None):
     """A machine's file from its linked audio part and, when given, its GUI part and its
     on-chip-loader blob (L2PL, encode_l2pl) (CONT added by the package)."""
     sections = [(b'IDNT', encode_idnt(m.native_name)), (b'DESC', encode_desc(m.definition, artwork=artwork(m) if gui else None)),
-                (b'REQS', encode_reqs(part['requests'], gui=gui_requests(m) if gui else ())),
+                # The GUI part's own blocks first (a display drawing on the voice unit links its voice
+                # array and shared state), in its link's order, which its fix-ups index; then the display state.
+                (b'REQS', encode_reqs(part['requests'], gui=[*gui['requests'], *gui_requests(m)] if gui else ())),
                 (b'NEED', encode_strings(needs(m, part))), *([(b'GUIP', encode_part(gui))] if gui else []),
                 (b'AUDP', encode_part(part)), *([(b'L2PL', l2)] if l2 else []),
                 (b'META', encode_meta({'name': getattr(m, 'name', m.id), 'description': getattr(m, 'description', ''),

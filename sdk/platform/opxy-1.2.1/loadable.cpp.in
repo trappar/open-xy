@@ -58,7 +58,24 @@ void sdk_loader_tick() __asm__("sdk_loader_tick");
 u32 sdk_l2_add(const opxy::platform::l2_loader::Blob* blob) __asm__("sdk_l2_add");
 u32 sdk_l2_where(u32 number, u32 cls) __asm__("sdk_l2_where");
 @DECLARATIONS@
+unsigned long long sdk_muldi3(unsigned long long a, unsigned long long b) __asm__("sdk_muldi3");
 }
+
+// The export ___muldi3 (a 64-bit product's low 64 bits, the compiler's call for a long long
+// multiply), from 16-bit pieces so nothing here calls it: the base links no compiler runtime
+// archive for it, which only some hosts' pinned compilers carry (tooling/runtime.py).
+// BEGIN sdk_muldi3
+unsigned long long sdk_muldi3(unsigned long long a, unsigned long long b) {
+    const u32 al = static_cast<u32>(a), ah = static_cast<u32>(a >> 32);
+    const u32 bl = static_cast<u32>(b), bh = static_cast<u32>(b >> 32);
+    const u32 p00 = (al & 0xffff) * (bl & 0xffff), p01 = (al & 0xffff) * (bl >> 16);
+    const u32 p10 = (al >> 16) * (bl & 0xffff), p11 = (al >> 16) * (bl >> 16);
+    const u32 middle = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff);
+    const u32 low = (p00 & 0xffff) | (middle << 16);
+    const u32 high = p11 + (p01 >> 16) + (p10 >> 16) + (middle >> 16) + al * bh + ah * bl;
+    return static_cast<unsigned long long>(high) << 32 | low;
+}
+// END sdk_muldi3
 
 // R0 = first byte, R1 = end: write back every data cache line of the range, then
 // invalidate its instruction cache lines (32-byte lines), so fetches see the copy.
@@ -880,14 +897,16 @@ u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o) {
     o.parameters = parameters;
     // REQS: each role's blocks, in order.
     const unsigned char* reqs = section[2];
-    const u32 requests = bytes[2] >= 8 ? get32(reqs) : 5, stride = bytes[2] >= 8 ? get32(reqs + 4) : 0;
-    if (requests > 4 || stride < 16 || stride % 4 || stride > 256 || requests * stride > bytes[2] - 8) return 12;
+    // At most 4 a role: a GUI part that draws on its voice unit links its own voice array and shared state.
+    const u32 requests = bytes[2] >= 8 ? get32(reqs) : 9, stride = bytes[2] >= 8 ? get32(reqs + 4) : 0;
+    if (requests > 8 || stride < 16 || stride % 4 || stride > 256 || requests * stride > bytes[2] - 8) return 12;
     u32 block_bytes[2][4], block_align[2][4], purposes[2][4], blocks[2] = {};
     for (u32 k = 0; k < requests; ++k) {
         const unsigned char* r = reqs + 8 + stride * k;
         const u32 role = r[0], purpose = r[1], n = get32(r + 4), a = get32(r + 8);
         if ((role != 1 && role != 2) || purpose < 1 || purpose > 3 || !power_of_two(a, 4, 4096) || n >= 1u << 28) return 12;
         const u32 b = role - 1;
+        if (blocks[b] == 4) return 12;
         block_bytes[b][blocks[b]] = n;
         block_align[b][blocks[b]] = a;
         purposes[b][blocks[b]++] = purpose;

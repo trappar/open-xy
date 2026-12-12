@@ -1305,7 +1305,9 @@ def linked_machines(directory, tools, profile, machines, definitions, runtime_me
             'Machines exceed the shared module memory, ' + overflow)
     for m in machines:
         if m not in core:
-            alone = link(directory, tools, profile, definitions, machines, [m], 'fit', runtime_members, ())
+            # Beside the loaded machines: shared units (startup's included) call their runtime.
+            alone = link(directory, tools, profile, definitions, machines,
+                         [x for x in machines if x is m or loadable.loaded(x)], 'fit', runtime_members, ())
             require(alone is None, f'{m.id} exceeds the shared module memory on its own, ' + str(alone))
     for e in extensions_of(machines):
         beside = link(directory, tools, profile, definitions, machines, core, 'fit', runtime_members, (e,))
@@ -1649,12 +1651,17 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
 
     in_parallel([*([u for u in units if u[1] is m] for m in machines), *([u] for u in units if u[1] is None)],
                 lambda unit: finished_unit(*unit))
+    outside = []  # every loaded machine's, so one build names them all
     for x in machines:
         if loadable.loaded(x):  # a part binds to the base only through the export table
-            loadable.check_imports(x, [read(directory / name) for name, owner, step in units
-                                       if owner is x and loadable.is_body(owner, step)])
-            loadable.check_imports(x, [read(directory / name) for name, owner, step in units
-                                       if owner is x and loadable.is_gui_part(owner, step)], 'GUI')
+            parts = (('audio', [name for name, owner, step in units if owner is x and loadable.is_body(owner, step)]),
+                     ('GUI', loadable.gui_objects(directory, units, x)))
+            for part, names in parts:
+                try:
+                    loadable.check_imports(x, [read(directory / name) for name in names], part)
+                except ValueError as error:
+                    outside.append(str(error))
+    require(not outside, '\n'.join(outside))
     for m in machines:
         if offered and hot_functions(m) is not None:
             check_hot_functions(m, *hot_found.get(m.id, (set(), set())))
@@ -1683,7 +1690,9 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
                    {m.id: m.name for m in machines})
     stack_usage(directory)
     loader_on = l2_loader.SERVICE in data_services
-    runtime_members = runtime_objects(directory, gcc, plan(machines, profile), definitions)
+    # A loaded machine's objects are not the base's: what they call goes through the export table.
+    runtime_members = runtime_objects(directory, gcc, [u for u in plan(machines, profile)
+                                                        if u[1] is None or not loadable.in_file(u[1], u[2])], definitions)
     if loader_on:
         write_l2_records(directory, tools, [], l2_wide_on(profile, machines))   # the first link's empty table
     linked = linked_machines(directory, tools, profile, machines, definitions, runtime_members)
@@ -1700,15 +1709,18 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
     if any(loadable.loaded(m) for m in linked):
         _sections, symbols = elf32(read(directory / 'module.elf'))
         rooms = loadable.rooms(directory, plan(machines, profile), object_memory)
-        gui_rooms = loadable.rooms(directory, plan(machines, profile), object_memory, loadable.is_gui_part)
+        units = plan(machines, profile)
+        gui_parts = {m.id: set(loadable.gui_objects(directory, units, m)) for m in linked if loadable.loaded(m)}
+        gui_rooms = loadable.rooms(directory, units, object_memory,
+                                   lambda m, step, name: loadable.loaded(m) and name in gui_parts[m.id])
         # Every part is linked at the module's end (and DELTA above it, for its fix-ups): any
         # address would do, since the device places each in its own heap block.
         address = -(-symbols['__extensions_module_end']['value'] // loadable.LINE) * loadable.LINE
-        exports = [symbols[name]['value'] for name in loadable.EXPORT_NAMES]
+        exports = [symbols[name]['value'] for name in loadable.EXPORT_SYMBOLS]
         index = []
         for m in sorted((m for m in linked if loadable.loaded(m)), key=loadable.loaded):
             objects = [name for name, owner, step in plan([m], profile) if loadable.is_body(owner, step)]
-            gui_objects = [name for name, owner, step in plan([m], profile) if loadable.is_gui_part(owner, step)]
+            gui_objects = loadable.gui_objects(directory, plan([m], profile), m)
             data, image, summary = loadable.link_body(directory, tools, execute, m, objects, address, rooms[m.id], exports,
                                                       gui_objects, gui_rooms.get(m.id, 0),
                                                       l2_part(directory, tools, m, objects))
