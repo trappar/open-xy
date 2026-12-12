@@ -51,12 +51,19 @@ int sdk_loader_owned(u32 page) __asm__("sdk_loader_owned");
 int sdk_loader_installed(const void* name) __asm__("sdk_loader_installed");
 u32 sdk_voice_ticks() __asm__("sdk_voice_ticks");
 u32 sdk_screen_activation(u32 page, u32 track) __asm__("sdk_screen_activation");
+u32 sdk_loader_board(void* board, const unsigned char* message) __asm__("sdk_loader_board");
+void sdk_loader_tick() __asm__("sdk_loader_tick");
 @DECLARATIONS@
 }
 
 // R0 = first byte, R1 = end: write back every data cache line of the range, then
 // invalidate its instruction cache lines (32-byte lines), so fetches see the copy.
 // sdk_loader_cycles: the core's cycle counter, for the load's stage times.
+// sdk_loader_tick_hook: the audio role's background service tick (stock's call at 8c0ba4f4,
+// the audio_tick site the audio transport and the L2 loader share): stock's service, through
+// the audio transport's handler when the build links it, then the L2 loader's tick when the
+// build links it, then the loader's, with every caller-scratch register preserved
+// (hook.inc's HOOK_SAVE and HOOK_RESTORE, written out), as l2_loader_hooks.s does.
 asm(R"(
     .pushsection .text
     .align 2
@@ -85,6 +92,41 @@ sdk_loader_cycles:
     R0 = CYCLES;
     RTS;
     .size sdk_loader_cycles, .-sdk_loader_cycles
+    .extern sdk_telemetry_tick
+    .extern sdk_l2_tick
+    .extern kit_absent
+    .extern sdk_hook_save
+    .extern sdk_hook_restore
+    .global sdk_loader_tick_hook
+    .type sdk_loader_tick_hook, STT_FUNC
+sdk_loader_tick_hook:
+    LINK 0;
+    SP += -12;
+    P1.L = sdk_telemetry_tick;
+    P1.H = sdk_telemetry_tick;
+    P2.L = kit_absent;
+    P2.H = kit_absent;
+    CC = P1 == P2;
+    IF !CC JUMP 1f;
+    P1.L = 0x6a10;
+    P1.H = 0x8d4d;
+1:  CALL (P1);
+    SP += 12;
+    LINK 0;
+    CALL sdk_hook_save;
+    P1.L = sdk_l2_tick;
+    P1.H = sdk_l2_tick;
+    P2.L = kit_absent;
+    P2.H = kit_absent;
+    CC = P1 == P2;
+    IF CC JUMP 2f;
+    CALL (P1);
+2:  CALL sdk_loader_tick;
+    CALL sdk_hook_restore;
+    UNLINK;
+    UNLINK;
+    RTS;
+    .size sdk_loader_tick_hook, .-sdk_loader_tick_hook
     .popsection
 )");
 
@@ -114,7 +156,7 @@ const u32 kExportCount = sizeof kExports / sizeof kExports[0];
 const u32 kSlots = @SLOTS@, kIndexBytes = @INDEX_BYTES@, kSeen = 512, kLine = 32, kMaxFixups = 16384;
 
 // A placed part: where it is, its entries (addresses), its blocks' addresses and purposes.
-struct Part { u32 at, end, imports, fixups, entries[4], block_at[4], purposes[4], blocks; };
+struct Part { u32 at, end, imports, fixups, veneers, entries[4], block_at[4], purposes[4], blocks; };
 // One generic slot: the same for any machine.
 const u32 kTaken = 4;  // heap blocks a slot may hold (GUI role: descriptor, GUI part, renderer, audio part)
 struct Slot {
@@ -133,22 +175,12 @@ u32 slot_count;
 // A slot's parameter names on the audio role, from its descriptor at boot.
 char labels[kSlots][8][16];
 
-// The audio role's result per slot for the GUI, in one word of stock's telemetry table
-// (080376e4, one on each board): the audio board's setter (8d4d666a) marks a changed word,
-// and stock sends it to the GUI's table (message 0xb4). Id 25, which stock neither writes
-// nor reads; tag 0xb. Bits: 31-28 tag, 27-23 slot, 22-18 reason (0 loaded). The table holds
-// one word, so the GUI sees the last slot's. (Interim: the agreement exchange replaces it.)
-const u32 kTelemetry = 0x080376e4, kAudioId = 25, kAudioTag = 0xbu << 28;
 bool audio_role;
 // --loadable-preload (a development build, for the benchmark): the GUI role, where the
 // benchmark runs, places every enabled machine's audio part too, at its screen initializer.
 const bool kPreload = @PRELOAD@;
 u32 audio_inits;
 u32 most(u32 v, u32 limit) { return v < limit ? v : limit; }
-u32 audio_word(u32 k) { return kAudioTag | k << 23 | (slots[k].reason & 31) << 18; }
-void audio_publish(u32 k) {
-    if (audio_role && k < slot_count) stock<u32(u32, u32)>(0x8d4d666a)(kAudioId, audio_word(k));
-}
 typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
 typedef int (*Method)(void*, u32, u32);
 template <class F> F function(const void* entry) { return reinterpret_cast<F>(const_cast<void*>(entry)); }
@@ -321,8 +353,9 @@ void stage_end(Stage stage) {
 }
 const char* const kStageNames[kStages] = {" read-us=", " check-us=", " place-us=", " sync-us="};
 u32 file_bytes;  // the last file's size (header)
+u32 file_at;     // where the last file's temporary copy was
 u32 put_stages(u32 at, u32 bytes) {
-    at = put(at, " bytes=", bytes);
+    at = hex(put(at, " bytes=", bytes), " copy-at=", file_at);
     for (u32 i = 0; i < kStages; ++i) at = put(at, kStageNames[i], stage_cycles[i] / 400);
     return at;
 }
@@ -369,6 +402,8 @@ void give_last(Slot& s) {
     --s.taken;
     heap_give(s.blocks[s.taken]);
     s.heap -= s.block_bytes[s.taken];
+    emit(put(hex(put(0, "  gave back block"), " at=", static_cast<u32>(reinterpret_cast<Address>(s.blocks[s.taken]))),
+             " bytes=", s.block_bytes[s.taken]));
 }
 void give_back(Slot& s) {
     s.factory = nullptr;
@@ -639,6 +674,7 @@ u32 place_part(const unsigned char* part, u32 part_bytes, Slot& s, const u32* bl
     o.end = start + next;
     o.imports = h.imports;
     o.fixups = h.fixups;
+    o.veneers = (veneer - (start + veneers)) / kVeneer;
     o.blocks = blocks;
     for (u32 k = 0; k < 4; ++k) o.entries[k] = k < h.entries ? start + get32(part + h.entry_table + 4 * k) : 0;
     return 0;
@@ -692,6 +728,7 @@ u32 place(Slot& s, File* file, Placed& o) {
     file_bytes = prefix_bytes = size;
     unsigned char* const f = static_cast<unsigned char*>(heap_take(size));
     if (!f) return 17;
+    file_at = static_cast<u32>(reinterpret_cast<Address>(f));
     copy(f, head, 64);
     unsigned char extra;
     u32 reason = file_read(f + 64, 1, size - 64, file) != size - 64 || file_read(&extra, 1, 1, file) != 0 ? 3 : 0;
@@ -1017,21 +1054,19 @@ void register_slot(u32 k) {
     s.registered = static_cast<u32>(result);
     if (!reason && result < 1) reason = 18;  // the registrar refused the numbers or the name
     s.reason = reason;
-    if (reason) give_back(s);
-    else s.factory = reinterpret_cast<Factory>(static_cast<Address>(s.audio.entries[0]));
+    if (reason) give_back(s);  // a prepared slot waits for the GUI role's results (decide)
     add_rows(k, o, result >= 1);
     u32 at = put(put(put(put(0, "slot ", k), " "), s.id), " line=", s.line);
     at = put(put(at, " engine=", s.engine), " page=", s.page);
     if (!reason) {
         at = put(put(put(put(at, " ready ms=", ticks * 328 / 1000), " name="), s.name), " heap=", s.heap);
-        at = put(put(hex(at, " at=", s.audio.at), " file=", s.bytes), " fixups=", s.fixups);
+        at = put(put(put(hex(at, " at=", s.audio.at), " file=", s.bytes), " fixups=", s.fixups), " veneers=", s.audio.veneers);
         at = put_stages(at, prefix_bytes);
     } else {
         at = put(at, " failed reason=", reason);
         if (reason == 21) at = put(put(at, " needs="), o.need);
     }
     emit(put(at, result < 0 ? " registered=-" : " registered=", result < 0 ? static_cast<u32>(-result) : result));
-    audio_publish(k);
 }
 
 // The heap the slots hold, for the log's summary line.
@@ -1040,31 +1075,129 @@ u32 heap_used() {
     for (u32 k = 0; k < slot_count; ++k) n += slots[k].heap;
     return n;
 }
-void load_all() {
-    start_log();
-    if (read_index()) {
-        emit(put(0, "index slots=", slot_count));
-        for (u32 k = 0; k < slot_count; ++k) register_slot(k);
-        emit(put(0, "heap used=", heap_used()));
+
+// ---- Both roles agree before a machine is activated (trappar/open-xy#26, section 6) ----
+// Each role prepares every enabled machine on its own: read, checked, placed in its heap
+// blocks and registered, its factory still the silent one (audio) and its page the generic
+// one (GUI). Then:
+// 1. The GUI role, at the end of its screen initializer, sends the audio role one board
+//    message (stock's sender 11a00ec0 on the board link 841460b4, type kBoardMessage, which
+//    no stock handler takes) with each slot's result: its reason, engine, page and file CRC.
+// 2. The audio role takes it in stock's board receiver, at the default case (8d5b18c4,
+//    sdk_loader_board), and its background tick (sdk_loader_tick) posts a job to stock's
+//    bg_worker (8d4dd728), where it decides: a slot both roles prepared with the same numbers
+//    and CRC is activated (its factory becomes the part's); every other slot it prepared
+//    gives back its heap blocks and is `processors disagree` (23). It answers with each slot's
+//    final reason, and again for any later results message.
+// 3. The GUI role, at the start of its next frame, activates the slots the answer says are
+//    active (their part page, if they have one) and gives back the blocks of every other.
+// Timeouts: with no results kAudioWait after its own preparation, the audio role decides
+// all its slots disagree; with no answer kGuiWait after its results (longer, so the audio
+// role has always decided first), the GUI role does the same. Nothing is freed after
+// activation, so neither side frees a machine the other is running.
+const u32 kBoardMessage = 0xe0, kBoardLink = 0x841460b4;
+const u32 kResults = 1, kAnswer = 2, kResultBytes = 7;  // reason, engine, page, CRC (4)
+const u32 kDisagree = 23;
+const u32 kAudioWait = 15 * 3049, kGuiWait = 20 * 3049;  // voice ticks (about 3049 a second)
+// Development (--loadable-disagree): the GUI role reports this machine's CRC wrong.
+const char kForceDisagree[] = "@DISAGREE@";
+typedef u32 Send(u32, u32, const void*, u32, u32, u32, u32);
+void board_send(const unsigned char* payload, u32 bytes) {
+    opxy::platform::stock_whole<Send, 0x11a00ec0>()(kBoardLink, kBoardMessage, payload, bytes, 0, 255, 255);
+}
+// What the other role sent: the receiver copies it, then counts it (heard).
+unsigned char received[2 + kSlots * kResultBytes];
+u32 received_bytes;
+volatile u32 heard;
+u32 handled;
+bool prepared, decided;
+volatile bool job_posted;
+u32 prepared_at;
+
+// Audio role: the slot's verdict on the GUI role's results (0 agreed).
+u32 verdict(u32 k, u32 count) {
+    const Slot& s = slots[k];
+    if (s.reason) return s.reason;
+    if (k >= count) return kDisagree;
+    const unsigned char* g = received + 2 + k * kResultBytes;
+    const bool same = !g[0] && g[1] == (s.engine & 255) && g[2] == (s.page & 255) && get32(g + 3) == s.crc;
+    return same ? 0 : kDisagree;
+}
+void decide(bool timed_out) {
+    decided = true;
+    const u32 count = timed_out ? 0 : most(received[1], (received_bytes - 2) / kResultBytes);
+    const u32 at = put(put(0, "agree t=", sdk_voice_ticks()), timed_out ? " no gui results" : " gui slots=");
+    emit(timed_out ? at : put(at, count));
+    for (u32 k = 0; k < slot_count; ++k) {
+        Slot& s = slots[k];
+        const u32 v = verdict(k, count);
+        if (!v) {
+            s.factory = reinterpret_cast<Factory>(static_cast<Address>(s.audio.entries[0]));
+        } else if (!s.reason) {
+            give_back(s);  // logs each block (emit): before this slot's line
+            s.reason = v;
+        }
+        u32 line = put(put(put(0, "slot ", k), " "), s.id);
+        line = v ? put(line, " off reason=", v) : put(line, " active");
+        if (k < count && !timed_out) {
+            const unsigned char* g = received + 2 + k * kResultBytes;
+            line = hex(put(line, " gui reason=", g[0]), " gui crc=", get32(g + 3));
+        }
+        emit(line);
     }
-    for (u32 k = slot_count; k < kSlots; ++k) slots[k].reason = 0;
+    opxy::platform::barrier();
+    emit(put(0, "heap used=", heap_used()));
+}
+void answer() {
+    unsigned char a[2 + kSlots];
+    a[0] = kAnswer;
+    a[1] = static_cast<unsigned char>(slot_count);
+    for (u32 k = 0; k < slot_count; ++k) a[2 + k] = static_cast<unsigned char>(slots[k].reason);
+    board_send(a, 2 + slot_count);
+}
+// bg_worker: decide once, then answer every results message heard so far.
+void agree_job(void*) {
+    const u32 now_heard = heard;
+    if (!decided) decide(!now_heard);
+    answer();
+    handled = now_heard;
+    format_events();
+    save(true, kAudioLog);
+    opxy::platform::barrier();
+    job_posted = false;
 }
 
-// Every few seconds on the GUI, a line for each slot whose tracks or audio word changed;
-// the audio word of each slot is caught from the telemetry table each frame.
-u32 seen_word[kSlots], shown[kSlots], shown_tracks[kSlots];
-// The table holds the audio role's latest word, one slot's: catch it.
-void catch_audio() {
-    const u32 a = *reinterpret_cast<const volatile u32*>(static_cast<Address>(kTelemetry + kAudioId * 4));
-    if (a >> 28 == kAudioTag >> 28 && (a >> 23 & 31) < slot_count) seen_word[a >> 23 & 31] = a;
+// GUI role: send each slot's result once, at the end of its screen initializer.
+u32 sent_at;
+bool sent, answered;
+void send_results() {
+    unsigned char m[2 + kSlots * kResultBytes];
+    m[0] = kResults;
+    m[1] = static_cast<unsigned char>(slot_count);
+    for (u32 k = 0; k < slot_count; ++k) {
+        const Slot& s = slots[k];
+        unsigned char* g = m + 2 + k * kResultBytes;
+        bool forced = kForceDisagree[0] != 0;
+        for (u32 i = 0; forced && i < 16; ++i) {
+            forced = s.id[i] == kForceDisagree[i];
+            if (!s.id[i]) break;
+        }
+        const u32 crc = s.crc ^ (forced ? 1 : 0);
+        g[0] = static_cast<unsigned char>(s.reason);
+        g[1] = static_cast<unsigned char>(s.engine);
+        g[2] = static_cast<unsigned char>(s.page);
+        for (u32 i = 0; i < 4; ++i) g[3 + i] = static_cast<unsigned char>(crc >> (8 * i));
+        if (forced) emit(put(put(put(put(0, "slot ", k), " "), s.id), " results forced to disagree"));
+    }
+    board_send(m, 2 + kResultBytes * slot_count);
+    sent = true;
+    sent_at = sdk_voice_ticks();
+    emit(put(put(0, "results sent t=", sent_at), " slots=", slot_count));
 }
-// The audio role's reason for slot k, once its word arrived: 0 loaded or not heard yet.
-u32 audio_reason(u32 k) {
-    const u32 w = seen_word[k];
-    return w >> 28 == kAudioTag >> 28 ? (w >> 18 & 31) : 0;
-}
+
+// Every few seconds on the GUI, a line for each slot whose tracks changed.
+u32 shown_tracks[kSlots];
 void status() {
-    catch_audio();
     const u32 t = sdk_voice_ticks();
     if (t - last_status < kStatusTicks) return;
     last_status = t;
@@ -1072,19 +1205,26 @@ void status() {
         u32 tracks = 0;
         for (u32 track = 0; track < 8; ++track)
             if (opxy::platform::track_engine(track) == slots[k].engine) tracks |= 1u << track;
-        if (tracks == shown_tracks[k] && seen_word[k] == shown[k]) continue;
+        if (tracks == shown_tracks[k]) continue;
         shown_tracks[k] = tracks;
-        const u32 w = shown[k] = seen_word[k];
         u32 at = put(put(put(put(put(0, "s t=", t), " slot=", k), " "), slots[k].id), " tracks=", tracks);
-        if (!w) {
-            at = put(at, " | audio=none");
-        } else {
-            at = put(put(put(at, " | audio reason=", w >> 18 & 31), " factory=", w >> 15 & 7), " renders=", w >> 12 & 7);
-            at = put(put(at, " starts=", w >> 10 & 3), " peak-bits=", w >> 5 & 31);
-        }
-        emit(at);
+        emit(put(at, " reason=", slots[k].reason));
     }
 }
+
+void load_all() {
+    start_log();
+    if (read_index()) {
+        emit(put(0, "index slots=", slot_count));
+        for (u32 k = 0; k < slot_count; ++k) register_slot(k);
+        emit(put(0, "heap prepared=", heap_used()));
+    }
+    for (u32 k = slot_count; k < kSlots; ++k) slots[k].reason = 0;
+    prepared_at = sdk_voice_ticks();
+    opxy::platform::barrier();
+    prepared = true;
+}
+
 
 // Whether a pattern of an instrument track or the CV track names the engine (abi: projects).
 bool uses(const unsigned char* project, u32 engine) {
@@ -1104,8 +1244,8 @@ bool uses(const unsigned char* project, u32 engine) {
 namespace {
 using opxy::screen::Leaf;
 using opxy::screen::PathNode;
-// The reason a slot's page shows: the GUI role's own, else the audio role's (telemetry).
-u32 reason_of(u32 k) { return slots[k].reason ? slots[k].reason : audio_reason(k); }
+// The reason a slot's page shows: the GUI role's own, or the audio role's answer.
+u32 reason_of(u32 k) { return slots[k].reason; }
 void show(Page* o, u32 i, const char* text) {
     if (!text[0]) text = " ";  // stock keeps a text leaf's last string; a space clears it
     char* last = o->shown[i];
@@ -1189,8 +1329,7 @@ Display displays[kSlots];
 const DisplayRecord* kept[kSlots];  // each placed GUI part's record (follow_audio)
 opxy::draw::Input display_input;
 
-void display_layout(Display& v, u32 renderer) {
-    const DisplayRecord& r = *v.record;
+void display_layout(Display& v, const DisplayRecord& r, u32 renderer) {
     u32 at = renderer;
     v.nodes = reinterpret_cast<PathNode**>(at_address(at));
     at += 4 * r.nodes;
@@ -1406,23 +1545,19 @@ void gui_slot(u32 k) {
     }
     const u32 ticks = sdk_voice_ticks() - started;
     gui_ticks += ticks;
-    // The audio role loads first: when its answer is here already and says the machine did
-    // not load, its failure page from the start, and nothing calls the GUI part.
-    const u32 audio = audio_reason(k);
     if (!reason) {
         for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
         descs[k] = at_address(o.at);
         s.audio = o.audio;  // placed only preloading, for the benchmark
-        if (kPreload) s.factory = reinterpret_cast<Factory>(static_cast<Address>(o.audio.entries[0]));
-        if (!o.display) {  // the part page, unless the audio role's word says it failed (follow_audio)
+        if (!o.display) {  // the part page once both roles agree (follow_audio); the generic page until then
             Display& v = displays[k];
             kept[k] = o.record;
-            v.record = audio ? nullptr : o.record;
+            v.record = nullptr;
             v.reset = reinterpret_cast<DisplayReset>(static_cast<Address>(o.gui.entries[0]));
             v.render = reinterpret_cast<DisplayRender>(static_cast<Address>(o.gui.entries[1]));
             v.valid = reinterpret_cast<DisplayValid>(static_cast<Address>(o.gui.entries[2]));
             v.state = at_address(o.state);
-            display_layout(v, o.renderer);
+            display_layout(v, *o.record, o.renderer);
         }
     }
     s.record.factory = reinterpret_cast<const char*>(kFactories[k]);  // called here only by the benchmark (preloading)
@@ -1443,13 +1578,12 @@ void gui_slot(u32 k) {
     at = put(put(at, " page=", s.page), " ms=", ticks * 328 / 1000);
     at = reason ? put(put(at, " failed reason=", reason), " shows=") : put(put(at, " name="), s.name);
     if (reason) at = put(put(put(at, s.id), ": "), kMessages[reason & 31]);
-    else if (audio) at = put(put(put(put(put(at, " audio reason=", audio), " shows="), s.id), ": "), kMessages[audio & 31]);
     else at = put(put_stages(at, prefix_bytes), " parameters=", o.parameters);
-    if (displays[k].record) {
-        at = put(hex(put(at, " display=part reason=ok"), " at=", o.gui.at), " gui-bytes=", o.end - o.gui.at);
-        at = put(put(at, " part=", o.gui.end - o.gui.at), " imports=", o.gui.imports);
+    if (kept[k]) {
+        at = put(hex(put(at, " display=part reason=ok"), " at=", o.gui.at), " heap=", s.heap);
+        at = put(put(put(at, " part=", o.gui.end - o.gui.at), " imports=", o.gui.imports), " veneers=", o.gui.veneers);
     } else {
-        at = put(put(at, " display=generic reason="), kDisplayReasons[(reason || audio ? 18 : o.display) & 31]);
+        at = put(put(at, " display=generic reason="), kDisplayReasons[(reason ? 18 : o.display) & 31]);
     }
     emit(put(put(at, " screen=", static_cast<u32>(page)), result < 0 ? " registered=-" : " registered=",
              result < 0 ? static_cast<u32>(-result) : result));
@@ -1470,46 +1604,63 @@ void gui_load_all() {
     start_log();
     if (read_index()) {
         emit(put(put(0, "index slots=", slot_count), " (gui)"));
-        catch_audio();
         for (u32 k = 0; k < slot_count; ++k) gui_slot(k);
-        emit(put(put(put(0, "gui heap used=", heap_used()), " ms="), gui_ticks * 328 / 1000));
+        emit(put(put(put(0, "gui heap prepared=", heap_used()), " ms="), gui_ticks * 328 / 1000));
     }
+    send_results();  // with no index too: then the audio role keeps nothing
 }
 
-// A slot with a placed GUI part follows the audio role's word: the failure page while it
-// says the machine failed (it loads on demand, so a failure can come at any project load
-// or engine change, and 17 can clear at a later one), the part page again once it says
-// loaded or not loaded yet; the part is never called while the failure page shows. The
-// page object is rebuilt where it is, so stock's page slot keeps pointing at it:
+// The audio role's answer (or, without one, kGuiWait after the results), at the start of a
+// GUI frame, before any page draws: each slot it says is active is activated here: its part
+// page, if it has one, replaces the generic page; every other slot gives back its blocks
+// (nothing calls its part, and its descriptor is no longer read) and its page says why. A
+// page already built is rebuilt where it is, so stock's page slot keeps pointing at it:
 // destroyed (stock frees its artwork), constructed with ID 0 (with an ID, stock's
 // constructor asserts on the occupied slot) and given its page back, its identity
 // (screens[k]) following; then its artwork loaded and bound as a standalone panel's is
-// (master_processor_panel.hpp). Called at the start of a frame, before any page draws.
+// (master_processor_panel.hpp).
+void show_part(u32 k) {
+    displays[k].record = kept[k];
+    screens[k].vtable = static_cast<const char*>(vtable_of(k));
+    screens[k].asset = asset_of(k);
+    Page* o = &pages[k];
+    if (!o->base.vtable) return;
+    opxy::screen::base_destroy(&o->base);
+    u32* words = reinterpret_cast<u32*>(o);
+    for (u32 i = 0; i < sizeof(Page) / 4; ++i) words[i] = 0;
+    opxy::screen::base_construct(&o->base, 0, asset_of(k));
+    o->base.vtable = vtable_of(k);
+    o->base.page = slots[k].page;
+    stock<void(opxy::screen::Base*)>(0x8d520ce0)(&o->base);  // load the artwork
+    if (o->base.svg) PartPage::init(o);
+}
 void follow_audio() {
+    if (answered || !sent) return;
+    const bool answer_heard = heard != 0;
+    if (!answer_heard && sdk_voice_ticks() - sent_at < kGuiWait) return;
+    answered = true;
+    const u32 count = answer_heard ? most(received[1], received_bytes - 2) : 0;
+    emit(put(put(0, "answer t=", sdk_voice_ticks()), answer_heard ? " slots=" : " none slots=", count));
     for (u32 k = 0; k < slot_count; ++k) {
-        const u32 audio = audio_reason(k);
-        if (!kept[k] || (displays[k].record != nullptr) == !audio) continue;
-        displays[k].record = audio ? nullptr : kept[k];
-        screens[k].vtable = static_cast<const char*>(vtable_of(k));
-        screens[k].asset = asset_of(k);
-        Page* o = &pages[k];
-        const bool built = o->base.vtable != nullptr;
-        if (built) {
-            opxy::screen::base_destroy(&o->base);
-            u32* words = reinterpret_cast<u32*>(o);
-            for (u32 i = 0; i < sizeof(Page) / 4; ++i) words[i] = 0;
-            opxy::screen::base_construct(&o->base, 0, asset_of(k));
-            o->base.vtable = vtable_of(k);
-            o->base.page = slots[k].page;
-            stock<void(opxy::screen::Base*)>(0x8d520ce0)(&o->base);  // load the artwork
-            if (o->base.svg) audio ? GenericPage::init(o) : PartPage::init(o);
+        Slot& s = slots[k];
+        const u32 audio = k < count ? received[2 + k] : kDisagree;
+        const bool active = !s.reason && !audio;
+        if (active) {
+            if (kPreload) s.factory = reinterpret_cast<Factory>(static_cast<Address>(s.audio.entries[0]));
+            if (kept[k]) show_part(k);
+        } else {
+            descs[k] = nullptr;
+            kept[k] = nullptr;
+            give_back(s);  // logs each block (emit): before this slot's line
+            if (!s.reason) s.reason = audio;
         }
-        u32 at = put(put(put(put(0, "gui slot ", k), " "), slots[k].id), " t=", sdk_voice_ticks());
-        at = put(put(put(put(at, " audio reason=", audio), " shows="), slots[k].id), ": ");
-        at = put(at, audio ? kMessages[audio & 31] : "its page");
-        at = put(at, audio ? " display=generic reason=failed" : " display=part reason=ok");
-        emit(put(put(at, " rebuilt=", built), " svg=", o->base.svg != nullptr));
+        u32 at = put(put(put(put(0, "gui slot ", k), " "), s.id), " audio reason=", audio);
+        if (active) at = put(at, displays[k].record ? " active display=part" : " active display=generic");
+        else at = put(put(put(put(at, " off shows="), s.id), ": "), kMessages[s.reason & 31]);
+        emit(at);
     }
+    emit(put(0, "gui heap used=", heap_used()));
+    save(true);
 }
 
 // Diagnostics for the menu: which slots' records are ours, pages ready and artwork
@@ -1641,4 +1792,32 @@ void sdk_loader_frame() {
     status();
     follow_audio();
     save(false);
+}
+
+// Stock's board receiver, default case (8d5b18c4): the loader's message (kBoardMessage),
+// copied the first time and counted every time; every other type goes to stock's handler
+// (8d5aeb58) unchanged. The audio role takes the GUI role's results; the GUI role, the
+// audio role's answer.
+u32 sdk_loader_board(void* board, const unsigned char* message) {
+    if (!message || message[2] != kBoardMessage) return stock<u32(void*, const unsigned char*)>(0x8d5aeb58)(board, message);
+    const u32 size = message[3];
+    if (size >= 2 && size <= sizeof received && (message[4] == kResults || message[4] == kAnswer)) {
+        if (!heard) {
+            for (u32 i = 0; i < size; ++i) received[i] = message[4 + i];
+            received_bytes = size;
+            opxy::platform::barrier();
+        }
+        heard = heard + 1;
+    }
+    return 0;
+}
+
+// The audio role's background tick (sdk_loader_tick_hook): once its machines are prepared,
+// a job to decide (agree_job) when the GUI role's results came or kAudioWait passed without
+// them, and again to answer any results message after that.
+void sdk_loader_tick() {
+    if (!prepared || job_posted) return;
+    if (decided ? heard == handled : !heard && sdk_voice_ticks() - prepared_at < kAudioWait) return;
+    job_posted = true;
+    stock<void(void*, u32, void (*)(void*), u32)>(0x8d4dd728)(nullptr, 0, &agree_job, 0);
 }

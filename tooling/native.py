@@ -1170,6 +1170,12 @@ def service_fallbacks(services, shared=False):
         # the extensions' router when the build links it; kit_absent tells it to call stock's
         # own dispatcher instead.
         fallbacks.setdefault('extensions', {})['sdk_extensions_key'] = 'kit_absent'
+    if 'loadable' in services:
+        # The loader's tick (loadable.cpp.in sdk_loader_tick_hook) runs stock's background service through the audio
+        # transport's handler and the on-chip loader's tick when the build links them; kit_absent tells it to call
+        # stock's own routine, and no L2 tick.
+        fallbacks.setdefault('telemetry', {})['sdk_telemetry_tick'] = 'kit_absent'
+        fallbacks.setdefault(l2_loader.SERVICE, {})['sdk_l2_tick'] = 'kit_absent'
     if 'l2_loader' in services:
         # The on-chip loader's tick runs stock's background service through the audio transport's handler when
         # the build links it; kit_absent tells it to call stock's own routine (l2_loader_hooks.s).
@@ -1517,18 +1523,21 @@ def adapter_source(folder, m, step, sweep, services, memory=voice_heap.STANDARD)
 
 def compile_collection(directory, toolchain, compiler, profile, machines, definitions, version, profiling=True,
                        sweep=False, mix=False, loadable_root=loadable.DEFAULT_ROOT,
-                       loadable_preload=False):
+                       loadable_preload=False, loadable_disagree=None):
     """Compile every machine and link those that fit (linked_machines), labelled with the
     release version; return the module bytes, report and patched profile. With `mix` the
     diagnostic runner ends with the mixed workload (tooling/benchmark.py mix_unit); without
     it the runner is compiled as before. With `loadable_preload` the GUI role places the loaded synths' audio
-    parts too, and a profiling build measures them (docs/profiling.md)."""
+    parts too, and a profiling build measures them (docs/profiling.md). `loadable_disagree`: a loaded machine
+    the GUI role reports wrong, so the processors disagree about it (development)."""
     require(type(profiling) is bool and type(sweep) is bool and type(mix) is bool,
             'Profiling, sweep and mix must be booleans')
     require(profiling or not sweep, 'A control sweep needs a profiling build')
     require(profiling or not mix, 'The mixed workload needs a profiling build')
     require(type(loadable_preload) is bool, 'Preload must be a boolean')
     require(not loadable_preload or any(loadable.loaded(m) for m in machines), 'Preloading needs a loadable machine')
+    require(loadable_disagree is None or any(loadable.loaded(m) and m.id == loadable_disagree for m in machines),
+            'Only a loadable machine can be made to disagree')
     directory = Path(directory)
     for m in machines:
         if m.display != 'stock':
@@ -1618,7 +1627,7 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
             obj.parent.mkdir(parents=True, exist_ok=True)
             if step == 'loadable':  # the run-time loader (tooling/loadable.py generate), compiled as an SDK unit
                 sdk_how[name] = ('cxx', str(loadable.generate(obj.parent, machines, loadable_root,
-                                                              loadable_preload)), includes(), defines)
+                                                              loadable_preload, loadable_disagree)), includes(), defines)
             else:
                 sdk_how[name] = (sdk_unit if input_features else plain_sdk_unit)(obj.parent, step)
 
@@ -2875,7 +2884,7 @@ def verification(stock, catalog, package, toolchain, compiler, *, require_record
         module, report, patch_profile = compile_collection(temporary, toolchain, compiler, profile, machines,
                                                            definitions, package_version(package), profiling, sweep,
                                                            mix, folder,
-                                                           chosen.get('preload', False))
+                                                           chosen.get('preload', False), chosen.get('disagree'))
         require(report['profiling'] is profiling, 'Compile profiling differs from manifest')
         expected_assets = prepare_assets(catalog, profile, linked_in(machines, report))
         expected_assets['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
@@ -2916,7 +2925,7 @@ def verification(stock, catalog, package, toolchain, compiler, *, require_record
 
 def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layout=None, profiling=True, sweep=False,
           overwrite=False, memory=STANDARD, late=False, mix=False, loadable_ids=(), loadable_root=loadable.DEFAULT_ROOT,
-          loadable_preload=False):
+          loadable_preload=False, loadable_disagree=None):
     """A firmware package. Its machines take their numbers from `layout` (by machine ID);
     the package's layout.json is that layout after this build, for the next one. `memory`
     is standard, or the builder's experimental larger memory, which the manifest and
@@ -2942,7 +2951,7 @@ def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layou
     version = startup_label.release_version()
     module, report, patch_profile = compile_collection(analysis, toolchain, compiler, profile, machines,
                                                        definitions, version, profiling, sweep, mix, loadable_root,
-                                                       loadable_preload)
+                                                       loadable_preload, loadable_disagree)
     prepared = prepare_assets(catalog, profile, linked_in(machines, report))
     prepared['os.ldr'] = assemble(stock, module, patch_profile, profile, len(profile['patches']),
                                   set(report['services']), profiling)
@@ -2967,7 +2976,9 @@ def build(out, toolchain, compiler, stock_os, stock_content, entries=None, layou
                                              **({'memory': EXPANDED, 'reserved_bytes': profile['reserved_bytes']}
                                                 if memory == EXPANDED else {}),
                                              **({'loadable': dict(machines=list(loadable_ids), root=loadable_root,
-                                                                  **({'preload': True} if loadable_preload else {}))}
+                                                                  **({'preload': True} if loadable_preload else {}),
+                                                                  **({'disagree': loadable_disagree}
+                                                                     if loadable_disagree else {}))}
                                                 if loadable_ids else {}),
                                              files={name: sha(read(output / name)) for name in tracked}))
     save_json(output / 'layout.json', layout_document(numbers_after(layout, machines),
@@ -3042,6 +3053,9 @@ def main(argv=None, command=None):
                                 help='development: the GUI role, where the benchmark runs, places every enabled '
                                      'machine\'s audio part too; a profiling build then measures loaded synths '
                                      '(docs/profiling.md)')
+            parser.add_argument('--loadable-disagree', metavar='ID',
+                                help='development: the GUI role reports this loaded machine wrong, so the two '
+                                     'processors disagree and leave it off (docs/loadable.md)')
     args = parser.parse_args(argv)
     # A failed command removes only the --out folder it created itself.
     created = command != 'verify' and not args.out.exists()
@@ -3097,7 +3111,7 @@ def main(argv=None, command=None):
         else:
             output, result = build(args.out, *tools, args.stock_os, args.stock_content, entries, layout,
                                    args.profiling == 'on', sweep, args.overwrite, memory, late, mix, args.loadable,
-                                   args.loadable_root, args.loadable_preload)
+                                   args.loadable_root, args.loadable_preload, args.loadable_disagree)
             print(json.dumps(result, indent=2))
             print('Local experimental package: ' + str(output))
             candidate = output / 'candidate'

@@ -107,8 +107,8 @@ R_LOW, R_HIGH, R_CALL, R_JUMP, R_WORD = 6, 7, 10, 13, 18
 REASONS = {1: 'no file', 2: 'bad header', 3: 'bad length', 4: 'CRC mismatch', 5: 'standard version',
            6: 'ABI major', 7: 'ABI minor newer', 8: 'other device', 9: 'other stock OS', 10: 'kind not supported',
            11: 'ID mismatch', 12: 'bad sections', 13: 'bad part', 14: 'bad fix-up', 15: 'call out of range',
-           16: 'bad import', 17: 'area full', 18: 'number refused', 19: 'no free slot', 20: 'unknown critical section',
-           21: 'missing capability', 22: 'turned off'}
+           16: 'bad import', 17: 'no room', 18: 'number refused', 19: 'no free slot', 20: 'unknown critical section',
+           21: 'missing capability', 22: 'turned off', 23: 'processors disagree'}
 
 
 # What a machine's page says when it did not load (the standard's required behaviour):
@@ -117,7 +117,8 @@ MESSAGES = {1: 'not installed', 2: 'damaged file', 3: 'damaged file', 4: 'damage
             6: 'for another Open-XY', 7: 'needs a newer Open-XY', 8: 'not for the OP-XY', 9: 'for another OS',
             10: 'not a synth', 11: 'wrong file name', 12: 'damaged file', 13: 'damaged file', 14: 'damaged file',
             15: 'damaged file', 16: 'damaged file', 17: 'does not fit in memory', 18: 'engine number taken',
-            19: 'too many machines', 20: 'needs a newer Open-XY', 21: 'needs a newer Open-XY', 22: 'turned off'}
+            19: 'too many machines', 20: 'needs a newer Open-XY', 21: 'needs a newer Open-XY', 22: 'turned off',
+            23: 'processors disagree'}
 
 
 def failure_message(id, reason):
@@ -238,20 +239,22 @@ def folder_of(root):
     return f'{root}/{FOLDER}'
 
 
-def generate(directory, machines, root, preload=False):
+def generate(directory, machines, root, preload=False, disagree=None):
     """loadable.cpp: the runtime (index, slots, loader, export table, the generic page and
     the searched tables). It holds nothing per loadable machine on either role; it is
     sized only by the number of built-in machines, whose table rows it copies
     (machine_tables.cpp builds them from their records). `preload` (--loadable-preload)
     has the GUI role place every enabled machine's audio part as well, for the benchmark,
-    which runs there."""
+    which runs there. `disagree` (--loadable-disagree, development) is a machine ID the GUI
+    role reports with a wrong CRC, so the processors disagree about it."""
     require(type(preload) is bool, 'Preload must be a boolean')
+    require(disagree is None or isinstance(disagree, str) and ID.fullmatch(disagree), 'Invalid machine ID to disagree on')
     folder = folder_of(root)
     declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_NAMES)]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
                   STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1,
-                  PRELOAD='true' if preload else 'false',
+                  PRELOAD='true' if preload else 'false', DISAGREE=disagree or '',
                   ASSET=GENERIC_ASSET, MESSAGES=', '.join('"' + MESSAGES.get(r, 'did not load') + '"' for r in range(32)),
                   DISPLAY_REASONS=', '.join('"' + DISPLAY_REASONS.get(r, str(r)) + '"' for r in range(32)),
                   EXPORTS=', '.join(f'reinterpret_cast<const void*>(&sdk_export_{k})' for k in range(len(EXPORT_NAMES))))

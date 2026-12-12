@@ -316,14 +316,25 @@ class Glue(unittest.TestCase):
             loaded = generate_voice(folder, SimpleNamespace(**{**vars(plain), 'loadable': 1})).read_text()
             self.assertIn('voices[kVoices] __attribute__((section(".bss.~oxl_voices")));', loaded)
 
-    def test_no_stock_edits_for_loading(self):
-        # Every machine loads at start (trappar/open-xy#23): the loadable service edits nothing
-        # in stock; it only links the runtime, and only in builds with a machine file.
+    def test_stock_edits_for_loading(self):
+        # Every machine loads at start (trappar/open-xy#23): the loadable service edits stock only
+        # for the processors' agreement: the board receiver's default case, which takes its
+        # message, and the audio role's background tick, which it shares with the audio transport
+        # and the L2 loader, its handler running theirs too. Builds without a machine file are unchanged.
         from tooling import native
-        from tooling.firmware import active_services
+        from tooling.firmware import active_services, hook_symbol
         from tooling.pipeline import config
         profile = config()
-        self.assertEqual([p for p in profile['patches'] if p.get('service') == 'loadable'], [])
+        own = [p for p in profile['patches'] if p.get('service') == 'loadable']
+        self.assertEqual([(p['address'], p['symbol'], p['call']) for p in own], [('0x8d5b18c4', 'sdk_loader_board', True)])
+        tick = next(p for p in profile['patches'] if p['address'] == '0x8c0ba4f4')
+        self.assertIn('loadable', profile['services']['audio_tick'])
+        for services, symbol in (({'loadable'}, 'sdk_loader_tick_hook'), ({'loadable', 'l2_loader'}, 'sdk_loader_tick_hook'),
+                                 ({'l2_loader', 'telemetry'}, 'sdk_l2_tick_hook'), ({'telemetry'}, 'sdk_telemetry_tick')):
+            self.assertEqual(hook_symbol(tick, services), symbol)
+        fallbacks = native.service_fallbacks({'loadable'})
+        self.assertEqual(fallbacks['telemetry']['sdk_telemetry_tick'], 'kit_absent')
+        self.assertEqual(fallbacks['l2_loader']['sdk_l2_tick'], 'kit_absent')
         plain = [machine('fm2op', False), machine('sift', False)]
         loaded = [machine('fm2op', False), machine('sift')]
         self.assertNotIn('loadable', active_services(profile, native.service_users(plain)))
@@ -375,35 +386,47 @@ class Glue(unittest.TestCase):
         self.assertIn('note_catalog(k, id, admitted);', text)
         self.assertIn('note_first_frame();', text)
 
-    def test_audio_failure_shows_the_failure_page(self):
-        # Device test 11: the audio role refused vader (17) while the GUI role placed its part
-        # and drew vader's own page, empty. The GUI role never calls a part whose audio side is
-        # absent: at registration when the audio word is already there, else once it arrives.
+    def test_activated_only_where_both_roles_agree(self):
+        # Contract section 6: each role prepares, the GUI role sends its results, the audio role
+        # activates only what both prepared alike, frees the rest and answers, and the GUI role
+        # follows the answer. Until then a slot's factory is the silent one and its page generic.
         with tempfile.TemporaryDirectory() as folder:
             text = L.generate(folder, [machine('sift')], '/yaffs2').read_text()
+            forced = L.generate(folder, [machine('sift')], '/yaffs2', disagree='sift').read_text()
         body = lambda head: text[text.index(head):][:text[text.index(head):].index('\n}\n')]
-        load_all = body('void gui_load_all() {')
-        self.assertLess(load_all.index('catch_audio();'), load_all.index('gui_slot(k);'))
-        gui_slot = body('void gui_slot(u32 k) {')
-        self.assertIn('const u32 audio = audio_reason(k);', gui_slot)
-        self.assertIn('v.record = audio ? nullptr : o.record;', gui_slot)  # no part page, so the generic one
-        self.assertIn('kept[k] = o.record;', gui_slot)  # its page again once the failure clears (follow_audio)
-        self.assertIn('kDisplayReasons[(reason || audio ? 18 : o.display) & 31]', gui_slot)
-        self.assertEqual(L.DISPLAY_REASONS[18], 'failed')
-        switch = body('void follow_audio() {')
-        self.assertIn('displays[k].record = audio ? nullptr : kept[k];', switch)  # the part is never called meanwhile
-        self.assertIn('screens[k].vtable = static_cast<const char*>(vtable_of(k));', switch)
-        self.assertIn('screens[k].asset = asset_of(k);', switch)
+        self.assertIn('const char kForceDisagree[] = "";', text)
+        self.assertIn('const char kForceDisagree[] = "sift";', forced)
+        register = body('void register_slot(u32 k) {')
+        self.assertNotIn('s.factory =', register)  # prepared, not activated
+        self.assertIn('prepared = true;', body('void load_all() {'))
+        gui_load = body('void gui_load_all() {')
+        self.assertLess(gui_load.index('gui_slot(k);'), gui_load.index('send_results();'))
+        self.assertIn('v.record = nullptr;', body('void gui_slot(u32 k) {'))  # the generic page until agreed
+        # Agreed: both prepared it (reason 0) with the same engine, page and file CRC.
+        verdict = body('u32 verdict(u32 k, u32 count) {')
+        self.assertIn('!g[0] && g[1] == (s.engine & 255) && g[2] == (s.page & 255) && get32(g + 3) == s.crc', verdict)
+        decide = body('void decide(bool timed_out) {')
+        self.assertIn('s.factory = reinterpret_cast<Factory>', decide)
+        self.assertIn('give_back(s);  // logs each block (emit): before this slot\'s line\n            s.reason = v;', decide)
+        # The audio role decides in bg_worker, never in the receiver or the audio task.
+        tick = body('void sdk_loader_tick() {')
+        self.assertIn('(0x8d4dd728)(nullptr, 0, &agree_job, 0);', tick)
+        self.assertIn('kAudioWait', tick)
+        receiver = body('u32 sdk_loader_board(void* board, const unsigned char* message) {')
+        self.assertIn('stock<u32(void*, const unsigned char*)>(0x8d5aeb58)(board, message)', receiver)
+        self.assertNotIn('give_back', receiver)
+        self.assertIn('kAudioWait = 15 * 3049, kGuiWait = 20 * 3049', text)  # the GUI waits longer
+        follow = body('void follow_audio() {')
+        self.assertIn('if (kept[k]) show_part(k);', follow)
+        self.assertLess(follow.index('descs[k] = nullptr;'), follow.index('give_back(s);'))
+        show = body('void show_part(u32 k) {')
         # Built with ID 0 (stock asserts on an occupied page slot), then given its page back.
-        self.assertIn('base_construct(&o->base, 0, asset_of(k));', switch)
-        self.assertIn('o->base.page = slots[k].page;', switch)
-        self.assertIn('audio ? GenericPage::init(o) : PartPage::init(o);', switch)
+        self.assertIn('base_construct(&o->base, 0, asset_of(k));', show)
+        self.assertIn('o->base.page = slots[k].page;', show)
         frame = body('void sdk_loader_frame() {')
         self.assertLess(frame.index('status();'), frame.index('follow_audio();'))
-        part = body('struct PartPage {')
-        self.assertNotIn('"failed"', part)
-        # A machine turned off is unchanged: the GUI role's own reason, never read.
-        self.assertIn('u32 reason_of(u32 k) { return slots[k].reason ? slots[k].reason : audio_reason(k); }', text)
+        self.assertEqual(L.MESSAGES[23], 'processors disagree')
+        self.assertEqual(L.REASONS[17], 'no room')
 
     def test_failure_messages(self):
         self.assertEqual(set(L.MESSAGES), set(L.REASONS))
