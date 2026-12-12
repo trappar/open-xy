@@ -277,7 +277,7 @@ class GuiPart(unittest.TestCase):
         self.assertEqual(why(gui_file(display=dict(DISPLAY, paths=5))), 3)  # beyond the SDK's budget
         self.assertEqual(why(gui_file(state=False)), 4)
         self.assertEqual(why(gui_file(gui_part(align=16))), 13)
-        self.assertEqual(why(gui_file(gui_part(entries=[0, 4]))), 13)  # three entries at least
+        self.assertEqual(why(gui_file(gui_part(entries=[0]))), 13)  # two entries at least
         self.assertEqual(why(gui_file(gui_part([(14, L.WORD, L.BASE_PART, 0, 0)]))), 14)
         self.assertEqual(why(gui_file(gui_part(imports=[len(L.EXPORT_NAMES)]))), 16)  # needs a newer export table
         data = gui_file()
@@ -551,9 +551,10 @@ class Glue(unittest.TestCase):
                       'shift': [{'id': 'oct', 'label': 'Octave', 'default': 0.375,
                                  'mapping': {'kind': 'enum', 'labels': ['16ft', '8ft', '4ft', '2ft']}}]}
         desc = L.decode_desc(L.encode_desc(definition))
-        saved, aux, flags, *defaults = desc['control']
+        saved, aux, flags, *defaults, state_bytes, state_align = desc['control']
         self.assertEqual((saved, aux, flags), (572, 1 << 11, L.CONTROL_UNIQUE | L.CONTROL_SHARED_LFO))
         self.assertEqual(defaults, [16384 << 16] + [0] * 7)
+        self.assertEqual((state_bytes, state_align), (4, 4))
         count, *rest = desc['shift']
         self.assertEqual((count, rest[:8]), (1, [4, 1, 1, 1, 1, 1, 1, 1]))
         self.assertEqual(rest[16][:16].rstrip(b'\0'), b'octave')
@@ -564,7 +565,13 @@ class Glue(unittest.TestCase):
         conductor = machine(resources={'outputPeakQ31': 5, 'voiceBytes': 4,
                                        'trackControl': {'stateBytes': 4, 'stateAlignment': 4, 'unique': True, 'aux': [12]}})
         self.assertIn('service.control', L.needs(conductor, dict(requests=[])))
-        self.assertEqual(L.gui_entries(conductor)[3:], ['sift_control_reset', 'sift_control'])
+        self.assertEqual(L.gui_entries(conductor)[2:], ['sift_control_reset', 'sift_control'])
+        # The base holds the control states: one for a unique machine, else one per track, each rounded to its alignment.
+        conductor.definition['resources']['display'] = DISPLAY
+        self.assertEqual(L.gui_requests(conductor)[1:], [(L.CONTROL_STATE, 4, 4)])
+        shared = machine(resources={'outputPeakQ31': 5, 'voiceBytes': 4, 'display': DISPLAY,
+                                    'trackControl': {'stateBytes': 6, 'stateAlignment': 4, 'aux': [12]}})
+        self.assertEqual(L.gui_requests(shared)[1:], [(L.CONTROL_STATE, 16 * 8, 4)])
         bare = L.export_symbols(())
         self.assertEqual(bare[L.EXPORT_NAMES.index('_sdk_control_display')], 'kit_absent')
         self.assertEqual(L.export_symbols({'control'})[L.EXPORT_NAMES.index('_sdk_control_display')], '_sdk_control_display')

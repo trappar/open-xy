@@ -205,10 +205,11 @@ their numbers held and take a slot as well. `tooling/loadable.py` `parse_index` 
 
 Standard version 3 as [the standard](loadable-standard.md#2-the-file) describes, magic
 `XYMD`, interface 0.1. Written: `IDNT`, `DESC` 1.4 (below), `REQS` (audio: none; GUI:
-the GUI part's own blocks, then the display state; at most 4 a role), `NEED` (`service.<name>` per base service
+the GUI part's own blocks, then the display state, then with track control its states; at most 4 a role), `NEED` (`service.<name>` per base service
 the machine uses), `AUDP` (one entry, `audio`: its callback table, below), `L2PL` 1.0, not critical (below), `GUIP` 1.0, not critical (the display unit `display_binding.cpp`; entries
-`display_reset`, `display_render`, `display_validate`; with track control its `control_binding.cpp` and entries
-`control_reset`, `control`, then `control_save`, `control_load` when it keeps data with projects; header flag bit 0),
+`display_reset(state)`, `display_render(state, input, frame)`; with track control its `control_binding.cpp` and entries
+`control_reset(state)`, `control(state, input, overlay)`, then `control_save(state, data, most)`,
+`control_load(state, data, bytes)` when it keeps data with projects; header flag bit 0),
 `META`, `CONT`. The GUI part also takes the machine's own objects its display or control draws on, until none is
 needed (`gui_objects`): weave's display runs its engine, butterfly's reads tables in its voice unit. The GUI role
 then has its own copy, as it has of a built-in machine.
@@ -275,11 +276,12 @@ artwork ID stem and the artwork file, 32 bytes each, NUL-terminated. Only the GU
 it (`display_of`); a bad record means the generic page, never a refused file.
 
 `DESC` 1.3 adds four head words (head bytes 56): the track control record's offset and bytes,
-then the Shift row record's (0, 0: none). Track control (`CONTROL`, 44 bytes): saved bytes, the
+then the Shift row record's (0, 0: none). Track control (`CONTROL`, 52 bytes): saved bytes, the
 aux tracks it may take over (a bit per track index), flags (1 unique, 2 shared LFO, 4 input
-notes), the eight controls' defaults on an aux track. The GUI role adds the slot's row to the
-track control table from it and the part's control entries (`add_control`), as
-`adapters.track_control_row` writes a built-in one's; without the GUI part it does not control.
+notes), the eight controls' defaults on an aux track, then (`DESC` 1.4) the control state's
+bytes and alignment. The GUI role adds the slot's row to the track control table from it and
+the part's control entries (`add_control`), as `adapters.track_control_row` writes a built-in
+one's; without the GUI part it does not control.
 Shift row (`SHIFT`, 148 bytes): count, each control's choices and default field, then eight
 16-byte titles; the GUI role points the slot's synth control row at it (`SynthShift`), and the
 audio role's voice pool plays it ([voices](#voices)).
@@ -288,6 +290,17 @@ audio role's voice pool plays it ([voices](#voices)).
 bytes: voice bytes, voice alignment, zeroed prefix, capacity, shared bytes, shared
 alignment). Both roles check it (`loaded_voices.hpp` `valid`, `loadable.voice_valid`): every
 interface 0.1 file has one.
+
+### Display and track control
+
+As for the voices, the GUI role's glue is the base's. A loaded synth's display unit holds only
+its `display_reset` and `display` behind the two entries; the base clears the frame's path keys
+on a reset and checks every frame before applying it (`loadable.cpp.in` `frame_valid`, the
+checks of `draw::valid` on the display record's frame). With track control, the base holds the
+control state, a copy per track (16, aux tracks included) or one for a unique machine, in the
+GUI request block of purpose 4 sized from the control record, and calls the part's callbacks
+on the copy it picks through per-slot functions with the track control table's signatures; it
+bounds what `control_save` may keep to the saved bytes.
 
 Loader reasons: 1 no file, 2 bad header, 3 bad length, 4 CRC mismatch, 5 standard
 version, 6 interface major differs, 7 interface minor differs, 8 other device, 9 other stock OS, 10 kind,

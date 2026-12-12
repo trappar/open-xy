@@ -98,8 +98,10 @@ def pool_bytes(voice):
     shared_at = up(up(MACHINE_BYTES, voice_align) + voices * up(voice_bytes, voice_align), shared_align)
     return shared_at + (shared or 4) + max(voice_align, shared_align, 4) - 1
 # Track control (DESC 1.3): saved bytes, the aux tracks it may take over (a bit per track
-# index), flags (CONTROL_FLAGS), the eight controls' defaults on an aux track (Q15 << 16).
-CONTROL = struct.Struct('<3I8i')
+# index), flags (CONTROL_FLAGS), the eight controls' defaults on an aux track (Q15 << 16);
+# then (DESC 1.4) the control state's bytes and alignment, which the base holds a copy of per
+# track (one for a unique machine) in the GUI request CONTROL_STATE.
+CONTROL = struct.Struct('<3I8i2I')
 CONTROL_UNIQUE, CONTROL_SHARED_LFO, CONTROL_INPUT_NOTES = 1, 2, 4
 # A synth's Shift row (DESC 1.3, synth_controls.hpp SynthShift): count, each control's
 # choices and default field, then eight 16-byte titles.
@@ -125,16 +127,20 @@ MAX_SECTIONS, MAX_REQUESTS, ROLE_REQUESTS = 16, 8, 4  # requests in all, and a r
 WORD, LOW, HIGH, CALL = 1, 2, 3, 4  # fix-up kinds
 BASE_PART, BASE_IMPORT, BASE_REQUEST, BASE_ABSOLUTE = 0, 1, 2, 3
 ROLE_AUDIO, ROLE_GUI = 1, 2
-VOICES, SHARED, DISPLAY_STATE = 1, 2, 3  # request purposes
+VOICES, SHARED, DISPLAY_STATE, CONTROL_STATE = 1, 2, 3, 4  # request purposes
 HAS_GUI_PART = 1  # header flag
 REQUEST_SECTIONS = (('.oxl_voices', VOICES), ('.oxl_shared', SHARED))
 # The audio part's entry table (interface 0.1): its callback table (loaded_voices.hpp Audio:
 # initialize, start, destroy, render, release); the base holds the voice pool, method table
 # and storage.
 ENTRIES = ('audio',)
-GUI_ENTRIES = ('display_reset', 'display_render', 'display_validate')  # the GUI part's (display_binding.cpp)
-# Then, for a synth with track control, its callbacks (adapters.generate_control): reset and
-# control, and save and load when it keeps data with projects.
+# The GUI part's display callbacks (adapters.generate_loaded_display): reset(state) and
+# render(state, input, frame). The base clears the frame's path keys on a reset and checks
+# each frame before applying it.
+GUI_ENTRIES = ('display_reset', 'display_render')
+# Then, for a synth with track control, its callbacks on the state the base passes
+# (adapters.generate_loaded_control): reset and control, and save and load when it keeps
+# data with projects.
 CONTROL_ENTRIES = ('control_reset', 'control', 'control_save', 'control_load')
 # Why the GUI role drew a loaded machine's generic page instead of its GUI part (the log's
 # `display=generic reason=`); 13-17 are the part's placement refusals (REASONS).
@@ -596,7 +602,8 @@ def encode_control(definition):
     flags = (CONTROL_UNIQUE if control.get('unique') else 0) | (CONTROL_SHARED_LFO if control.get('sharedLfo') else 0) | \
         (CONTROL_INPUT_NOTES if control.get('inputNotes') else 0)
     aux = sum(1 << (t - 1) for t in control.get('aux', ()))
-    return CONTROL.pack(control.get('savedBytes', 0), aux, flags, *(d << 16 for d in catalog_defaults(definition)))
+    return CONTROL.pack(control.get('savedBytes', 0), aux, flags, *(d << 16 for d in catalog_defaults(definition)),
+                        control['stateBytes'], control['stateAlignment'])
 
 
 def encode_shift(definition):
@@ -937,7 +944,7 @@ def checked(data, at, end, line_id, crc_checked=True, copy_room=True):
     blocks = []
     for k in range(requests):
         role, purpose, _zero, bytes_, alignment, _zero2 = REQUEST.unpack_from(reqs, 8 + k * stride)
-        if role not in (ROLE_AUDIO, ROLE_GUI) or not 1 <= purpose <= 3 or not power_of_two(alignment, 4, MAX_ALIGN) or \
+        if role not in (ROLE_AUDIO, ROLE_GUI) or not 1 <= purpose <= 4 or not power_of_two(alignment, 4, MAX_ALIGN) or \
                 bytes_ >= 1 << 28:
             raise Refused(12)
         blocks.append((role, purpose, bytes_, alignment))
@@ -1115,9 +1122,17 @@ def artwork(m):
 
 
 def gui_requests(m):
-    """The GUI part's request blocks: its display state (resources.display.stateBytes)."""
+    """The GUI part's request blocks: its display state (resources.display.stateBytes), then
+    with track control its states: a copy per track (16, aux tracks included), or one for a
+    unique machine, each rounded up to its alignment."""
     display = m.definition['resources']['display']
-    return [(DISPLAY_STATE, display['stateBytes'], display['stateAlignment'])]
+    blocks = [(DISPLAY_STATE, display['stateBytes'], display['stateAlignment'])]
+    control = m.definition['resources'].get('trackControl') if m.kind == 'synth' else None
+    if control:
+        align = control['stateAlignment']
+        stride = -(-control['stateBytes'] // align) * align
+        blocks.append((CONTROL_STATE, (1 if control.get('unique') else 16) * stride, align))
+    return blocks
 
 
 # L2PL 1.0 (the audio part's on-chip-loader blob): blob bytes, then the counts of segments,
