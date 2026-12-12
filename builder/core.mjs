@@ -11,7 +11,7 @@ export const selectArtwork = Graphics.selectArtwork;
 // The init preset's authored settings, shared with tooling.adapters.default_preset
 // (write_builder inlines this same file's content for the offline export).
 import DEFAULT_PRESET_TEMPLATE from '../tooling/default_preset.json' with { type: 'json' };
-export const PROFILE_SHA256 = '012ed74bedd6291aaa394bc73ecd768ab05fafc92263b2aea4a4358b21c5eb73';
+export const PROFILE_SHA256 = '92bb583d3bc31d3d5584c59ce4081df1517ff01fc738913da939fe04ec7ba56d';
 export function requireThat(ok, message) { if (!ok) throw new Error(message); }
 const check = requireThat;
 const utf8 = new TextEncoder();
