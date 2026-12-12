@@ -145,9 +145,9 @@ class VoicePick(unittest.TestCase):
         # The pool every synth adapter shares (voice_pool.hpp), which the template includes.
         text = (ROOT / 'sdk/platform/opxy-1.2.1/voice_pool.hpp').read_text(encoding='utf-8')
         reference = (FIXTURES / 'voice_scan.cpp.in').read_text(encoding='utf-8')
-        for line in ('        if (const u32 free_bits = ~owned_bits & (0xffffffffu >> (32 - n))) {\n',
-                     '            else if (const u32 quiet = owned_bits & ~rendered_bits) sweep_some(quiet, counted);\n',
-                     '        if (__builtin_expect(!held(handle) && (handle->slot | handle->wants), 0)) settle(handle);\n'):
+        for line in ('    if (const u32 free_bits = ~owned_bits & (0xffffffffu >> (32 - n))) {\n',
+                     '        else if (const u32 quiet = owned_bits & ~rendered_bits) sweep_some(quiet, counted);\n',
+                     '    if (__builtin_expect(!held(handle) && (handle->slot | handle->wants), 0)) settle(handle);\n'):
             self.assertIn(line, text)
             self.assertNotIn(line, reference)
 
