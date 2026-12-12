@@ -315,30 +315,27 @@ report each: with 14 synths of 1.5-3% each, its 22 reports add about ten seconds
 
 A synth built with `--loadable` (a machine file, [loadable.md](loadable.md)) is
 measured only in a build with `--loadable-preload`. Stock's diagnostic runs on
-the GUI role, which then places every enabled file's audio part in `machines.txt`
-order after its own sections, at its screen initializer, and keeps it (the audio
-role does the same at its first load job, for playback). After every built-in
-machine's runs, the runtime hands the benchmark each loaded synth's slot in
-`machines.txt` order: its ID, its engine number, its factory, and whether it is
-placed now. It has the stock run (midpoint) only, never a sweep, so its figure is
+the GUI role, which then places every enabled file's audio part in its heap, in
+`machines.txt` order, at its screen initializer, as the audio role does for
+playback ([loading](loadable.md#loading-at-start)), and, with `l2_loader`, adds its
+L2 blob. After every built-in machine's runs, the runtime hands the benchmark each
+loaded synth's slot in `machines.txt` order: its ID, its engine number, its
+factory, and whether it is active. It has the stock run (midpoint) only, never a sweep, so its figure is
 for comparison, never a catalog record (`profile report` refuses it). A loaded
-synth that is not placed when the run starts has no report, and the collector
+synth that is not active when the run starts has no report, and the collector
 refuses the capture. The mixed workload ([synths together](#synths-together))
 plays the loaded synths after the built-in ones, in `machines.txt` order, through
-their slots' factories (the runtime's proxies), and marks them `loaded`.
+their slots' factories, and marks them `loaded`.
 
 The compile report's `benchmark_placement` says how each measured machine is
 placed: built in, with its factory's and render's addresses in the module, or
-loaded, with its line in `machines.txt` and the bytes its part takes. The device
-picks a loaded part's address: the GUI role's log, `loader.log`, gives it (`load ... at=`,
-[logs](loadable.md#logs)). `results.md` lists the placements, and
+loaded, with its line in `machines.txt` and the bytes its part takes. The heap
+picks a loaded part's address: the GUI role's log, `loader.log`, gives it (`gui slot
+... audio-at=`, [logs](loadable.md#logs)). `results.md` lists the placements, and
 `tools/cpu_compare.py` prints each side's, with the addresses when given that
 side's log (`--a-log`, `--b-log`), then the runs both builds share. To compare
 one synth built in against the same synth loaded, build all sides with
-`--sweep off` and the same machines. With `--loadable-period 16384` a loaded part
-starts at the same cache placement whatever `machines.txt` places before it
-([loadable](loadable.md)), so two orders compare the machines rather than where
-they landed.
+`--sweep off` and the same machines.
 
 ## What is measured
 
