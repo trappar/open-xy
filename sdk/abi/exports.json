@@ -1,5 +1,5 @@
 {
-  "comment": "The runtime's export table (docs/loadable-standard.md, section 3): a part imports these by ordinal (the list index). Append only within a major; a new entry is a minor bump.",
-  "abi": [1, 0],
-  "exports": ["___udivsi3", "___umodsi3", "___divsi3", "___modsi3", "_memset", "_memcpy", "sdk_voice_ticks"]
+  "comment": "The runtime's export table (docs/loadable-standard.md, section 3): a part imports these by ordinal (the list index). Append only within a major; a new entry is a minor bump. From 1.1 (feasibility, trappar/open-xy#36): players.cpp's services a note player's unit calls; 0 in a base without the players service.",
+  "abi": [1, 1],
+  "exports": ["___udivsi3", "___umodsi3", "___divsi3", "___modsi3", "_memset", "_memcpy", "sdk_voice_ticks", "__ZN4opxy8platform12player_stateEPv", "__ZN4opxy8platform12player_inputEPv", "__ZN4opxy8platform15player_controlsEPv", "__ZN4opxy8platform9play_planEPvmRKNS_6player4PlanE", "__ZN4opxy8platform11update_planEPvRKNS_6player6UpdateE"]
 }

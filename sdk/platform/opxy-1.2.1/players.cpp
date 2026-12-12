@@ -221,11 +221,41 @@ void player_output(void* object, opxy::player::Display& display) {
 using namespace opxy::platform;
 using opxy::u32;
 
+namespace {
+// A held type (feasibility, open-xy#36): a loadable player an index line names whose file did not load. Stock
+// never meets a type with no object (its pages and controller read the track's object), so the track gets a
+// stand-in: a stock Maestro object that answers the held type, so the project keeps it and its saved parameters,
+// and that takes no note, so the instrument plays each note as it comes. Its type is the first word of State.
+u32 held_type(void* object) { return *static_cast<const u32*>(player_state(object)); }
+u32 held_routing(void*) { return 0; }
+u32 held_press(void*, u32, u32, u32, u32) { return 0; }
+const void* const held_vtable[16] = {
+    reinterpret_cast<const void*>(0x8d57d7b4), reinterpret_cast<const void*>(0x8d57d834),
+    reinterpret_cast<const void*>(&held_type), reinterpret_cast<const void*>(&held_routing),
+    reinterpret_cast<const void*>(0x8d57d3d8), reinterpret_cast<const void*>(&held_press),
+    reinterpret_cast<const void*>(kMaestroRelease), reinterpret_cast<const void*>(kMaestroReset),
+    reinterpret_cast<const void*>(0x8d57d408), reinterpret_cast<const void*>(0x8d57d3e4),
+    reinterpret_cast<const void*>(kMaestroAllOff), reinterpret_cast<const void*>(kMaestroActive),
+    reinterpret_cast<const void*>(0x8d57d3fc), reinterpret_cast<const void*>(kMaestroStep),
+    reinterpret_cast<const void*>(0x8d57d3cc), reinterpret_cast<const void*>(0x8d57d3c0)
+};
+bool held(u32 type) { return type >= kStockTypes && !player_owned(type) && sdk_player_held && sdk_player_held(type); }
+}
+
 // An owned type becomes a stock Maestro without the selection flag, which
 // would reset the track's recorded Maestro chord, then takes its own methods.
 void* sdk_player_build(u32 track, u32 type, u32 flag) {
     if (flag && track < kTracks) settle_until[track] = gui_frames + kSettleFrames;  // a menu build
     const Player* p = player_owned(type);
+    if (!p && held(type)) {
+        void* object = stock<void*(u32, u32, u32)>(kFactory)(track, kMaestro, 0);
+        if (object) {
+            __builtin_memset(player_state(object), 0, opxy::player::state_bytes);
+            *static_cast<u32*>(player_state(object)) = type;
+            *static_cast<const void* const**>(object) = held_vtable;
+        }
+        return object;
+    }
     if (!p) return reinterpret_cast<void*>(kContinue);
     void* object = stock<void*(u32, u32, u32)>(kFactory)(track, kMaestro, 0);
     if (object) {
@@ -246,15 +276,16 @@ void* sdk_player_build(u32 track, u32 type, u32 flag) {
     return object;
 }
 
-// Stock replaces a loaded type of 1 or at least 5 with Arpeggio.
-u32 sdk_player_keep(u32 type) { return player_owned(type) != nullptr; }
+// Stock replaces a loaded type of 1 or at least 5 with Arpeggio. A held type is kept (its stand-in, above), so the
+// project keeps it, and its parameters, for when the file is back.
+u32 sdk_player_keep(u32 type) { return player_owned(type) != nullptr || held(type); }
 
 // An owned type uses Maestro's controller. Any other type outside the stock
 // table uses Arpeggio's, as a loaded project would.
 u32 sdk_player_ui_type() {
     const u32 type = stock<u32()>(kSelectedType)();
     if (type < kStockTypes) return type;
-    return player_owned(type) ? kMaestro : kArpeggio;
+    return player_owned(type) || held(type) ? kMaestro : kArpeggio;
 }
 
 // Maestro's GUI turn handler supplies (controller, index, event). The turn

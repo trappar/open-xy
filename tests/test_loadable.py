@@ -280,6 +280,13 @@ class Index(unittest.TestCase):
         self.assertEqual(L.write_index([('ringmod', 1, 21, True, 'effect'), ('sift', 255, 84, True)]),
                          b'ringmod 1 21 on effect\nsift 255 84 on\n')
 
+    def test_player_lines(self):
+        # Feasibility (trappar/open-xy#36): a fifth token `player` marks a note player's stock type.
+        enabled, problems = L.parse_index(b'chords 20 172 on player\nx 21 172 on players\n')
+        self.assertEqual(enabled, [(1, 'chords', 20, 172, True, 'player')])
+        self.assertEqual(problems, [(2, 'malformed')])
+        self.assertEqual(L.write_index([('chords', 20, 172, True, 'player')]), b'chords 20 172 on player\n')
+
 
 class Glue(unittest.TestCase):
     def test_startup_without_loadable_is_unchanged(self):
@@ -741,7 +748,7 @@ class OnDemand(unittest.TestCase):
         lookup = body('int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {')
         self.assertNotIn('file_', lookup)
         self.assertIn('if (k >= slot_count) return 0;', lookup)
-        self.assertIn('if (s.off || s.effect || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;', lookup)
+        self.assertIn('if (s.off || !synth(s) || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;', lookup)
         self.assertIn('*factory = kFactories[k];', lookup)
         self.assertIn('if (kPreload) sdk_benchmark_loaded = benchmark_slot;', body('void sdk_loader_event(u32 kind) {'))
         with self.assertRaises(ValueError):

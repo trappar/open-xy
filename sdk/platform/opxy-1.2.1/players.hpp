@@ -262,6 +262,9 @@ extern "C" {
 // The table startup builds from the selected machines' records (machine_tables.cpp).
 extern const opxy::platform::PlayerEntry* sdk_players __asm__("sdk_players");
 extern opxy::u32 sdk_player_count __asm__("sdk_player_count");
+// Feasibility (open-xy#36): set by the loadable runtime, 1 for a type an index line names as a player whose
+// file did not load (absent, refused or turned off), so a project that uses it keeps the type; null without one.
+extern opxy::u32 (*sdk_player_held)(opxy::u32) __asm__("sdk_player_held");
 // saveShift: the routing-mode method (+0x0c) of a player whose shift row is its
 // parameter words 4..7. It answers 0 as every player's does; the service's turn
 // entry knows such a player by it (player_lifecycle.cpp).

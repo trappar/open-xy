@@ -39,6 +39,7 @@
 #include "amp_envelope.hpp"
 #include "barrier.hpp"
 #include "benchmark.hpp"
+#include "players.hpp"
 
 using opxy::u32;
 using opxy::u8;
@@ -58,6 +59,9 @@ int sdk_loader_installed(const void* name) __asm__("sdk_loader_installed");
 u32 sdk_voice_ticks() __asm__("sdk_voice_ticks");
 u32 sdk_screen_activation(u32 page, u32 track) __asm__("sdk_screen_activation");
 void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) __asm__("sdk_loader_engine");
+// players.cpp's compositor substitute (octaves, Shift, frames for every player); absent without the players service.
+u32 sdk_player_substitute(u32 selected) __asm__("sdk_player_substitute") __attribute__((weak));
+extern u32 (*sdk_screen_substitute)(u32) __asm__("sdk_screen_substitute");
 u32 sdk_loader_fx_list(void* list, const void* name, u32 id) __asm__("sdk_loader_fx_list");
 // The loadable area: the rest of the module region, from the module's end to 16 KiB below the
 // relocated stock tables, which a core-file build's boot stub takes (both linkers define the bounds).
@@ -144,6 +148,8 @@ struct Slot {
     char id[16], name[16];
     u32 engine, page, line, reason, registered, imports, fixups, off, bytes;  // bytes: the file's
     u32 effect;                    // a send effect (index token `effect`): engine is its effect number
+    u32 player;                    // a note player (index token `player`; feasibility, open-xy#36): engine is its stock
+                                   // player type (6..31); only the GUI role reads its file (the sequencer runs there)
     u32 at, end;                   // the placement while resident (GUI role: the descriptor's and part's)
     Factory factory;               // the part's entry 0 while resident (audio role)
     u32 generation;                // counts releases: an object of an older placement is never called
@@ -154,6 +160,7 @@ struct Slot {
 };
 Slot slots[kSlots];
 u32 slot_count;
+bool synth(const Slot& s) { return !s.effect && !s.player; }
 // A slot's parameter names on the audio role, from its descriptor at boot, so no stock
 // caller holds a string inside a part that may be released.
 char labels[kSlots][8][16];
@@ -453,8 +460,9 @@ const char kFolder[] = "@FOLDER@";
 const char kLog[] = "@FOLDER@/loader.log";
 const char kAudioLog[] = "@FOLDER@/loader-audio.log";
 const char kIndex[] = "@FOLDER@/machines.txt";
-enum Kind : u32 { kSynthAudio = 1, kSynthGui, kScreens, kProject, kPresets };
-const char* const kKinds[] = {"", "synth-init audio", "synth-init gui", "screen-init", "project-load", "preset-check"};
+enum Kind : u32 { kSynthAudio = 1, kSynthGui, kScreens, kProject, kPresets, kHeld };
+const char* const kKinds[] = {"", "synth-init audio", "synth-init gui", "screen-init", "project-load", "preset-check",
+                              "player-kept"};
 // sdk_companion_outcome (project_companion.hpp).
 const char* const kCompanions[5] = {"none", "ignored", "stale", "other", "applied"};
 struct Event { u32 kind, ticks, value, more; };
@@ -528,6 +536,7 @@ void format_events() {
         u32 at = put(put(put(put(0, written), " t=", e.ticks), " "), kKinds[e.kind]);
         if (e.kind == kProject) at = put(put(hex(at, " uses=", e.value), " companion="), kCompanions[e.more % 5]);
         if (e.kind == kPresets) at = put(put(at, " slots=", e.value & 0xffff), " registered=", e.value >> 16);
+        if (e.kind == kHeld) at = put(put(at, " slot=", e.value), " type=", e.more);
         emit(at);
     }
 }
@@ -622,10 +631,13 @@ void index_line(const unsigned char* p, u32 n, u32 number_of_line, char (*seen)[
         i = j;
     }
     u32 engine = 0, page = 0;
-    // An optional fifth token `effect` (feasibility, open-xy#36): the line's number is an effect's.
+    // An optional fifth token (feasibility, open-xy#36): `effect`, the line's number is an effect's; `player`, a
+    // note player's stock type.
     const bool effect = count == 5 && length[4] == 6 && token[4][0] == 'e' && token[4][1] == 'f' && token[4][2] == 'f' &&
                         token[4][3] == 'e' && token[4][4] == 'c' && token[4][5] == 't';
-    if (effect) count = 4;
+    const bool player = count == 5 && length[4] == 6 && token[4][0] == 'p' && token[4][1] == 'l' && token[4][2] == 'a' &&
+                        token[4][3] == 'y' && token[4][4] == 'e' && token[4][5] == 'r';
+    if (effect || player) count = 4;
     bool ok = count == 4 && length[0] <= 15 && token[0][0] >= 'a' && token[0][0] <= 'z' &&
               number(token[1], length[1], engine) && number(token[2], length[2], page) &&
               ((length[3] == 2 && token[3][0] == 'o' && token[3][1] == 'n') ||
@@ -651,6 +663,7 @@ void index_line(const unsigned char* p, u32 n, u32 number_of_line, char (*seen)[
     Slot& s = slots[slot_count++];
     s.off = length[3] == 3;
     s.effect = effect;
+    s.player = player;
     for (u32 i = 0; i < 16; ++i) s.id[i] = s.name[i] = id[i];
     s.engine = engine;
     s.page = page;
@@ -808,8 +821,10 @@ u32 place_part(const unsigned char* part, u32 part_bytes, u32 from, u32 limit, c
                const u32* block_align, const u32* purposes, u32 blocks, u32 stock_os, u32 entries_needed, Part& o) {
     PartHead h;
     if (const u32 reason = part_head(part, part_bytes, entries_needed, h)) return reason;
-    for (u32 k = 0; k < h.imports; ++k)
-        if (get32(part + h.imports_at + 4 * k) >= kExportCount) return 16;
+    for (u32 k = 0; k < h.imports; ++k) {
+        const u32 ordinal = get32(part + h.imports_at + 4 * k);
+        if (ordinal >= kExportCount || !kExports[ordinal]) return 16;  // a weak export (ABI 1.1) this base lacks
+    }
     // Placement: the part, then its blocks, below the file's copy.
     const u32 start = align_up(from, h.align);
     u32 next = start + h.image + h.bss;
@@ -951,7 +966,7 @@ u32 place(const Slot& s, File* file, Placed& o) {
     if (!same(f + 20, "OPXY")) return 8;
     const u32 stock_os = get32(f + 24);
     if (stock_os && stock_os != kStockOs) return 9;
-    if (get32(f + 28) != (s.effect ? 2u : 1u)) return 10;  // kind: a synth 1, a send effect 2
+    if (get32(f + 28) != (s.player ? 5u : s.effect ? 2u : 1u)) return 10;  // kind: a synth 1, a send effect 2, a player 5
     for (u32 i = 0; i < 16; ++i)
         if (f[32 + i] != static_cast<unsigned char>(s.id[i])) return 11;
     const u32 count = get32(f + 56), table = get32(f + 60);
@@ -975,7 +990,7 @@ u32 place(const Slot& s, File* file, Placed& o) {
         bytes[t] = length;
     }
     for (u32 t = 0; t < 4; ++t)
-        if (!section[t]) return 12;
+        if (!section[s.player && t == kAudp ? kGuip : t]) return 12;  // a player has no audio part, its unit is GUIP
     // SUMS: each section read whole must have the CRC listed there (the whole file's is
     // checked only when the audio role loads it); a file without SUMS gets structural
     // checks only.
@@ -1046,6 +1061,16 @@ u32 place(const Slot& s, File* file, Placed& o) {
         block_align[b][blocks[b]] = a;
         purposes[b][blocks[b]++] = purpose;
     }
+    // A player (GUI role only): its unit placed now, in this role's area, never released.
+    if (s.player) {
+        if (audio_role) return 10;
+        o.display = place_part(section[kGuip], bytes[kGuip], align_up(cursor, 4), limit, block_bytes[1], block_align[1],
+                               purposes[1], blocks[1], stock_os, 1, o.gui);
+        if (o.display) return o.display;
+        o.at = o.gui.at;
+        o.end = o.gui.end;
+        return 0;
+    }
     // AUDP: its header and entries only; the part is placed when a track uses it (load_part),
     // or, preloading, at the first job (audio role) or after the GUI's own sections (gui_preload).
     if (audio_role || kPreload) {
@@ -1104,6 +1129,13 @@ SynthControls runtime_controls[kRows];
 LfoMachine runtime_lfo[kRows];
 CompanionMachine runtime_companions[kRows + 1];  // ends with an empty row, as companions list machines
 u32 companion_count;
+// Loaded players (feasibility, open-xy#36): the players table (machine_tables.cpp), copied as the others, gets a
+// row per player slot the GUI role places; each row answers the part's Player record.
+using opxy::platform::Player;
+using opxy::platform::PlayerEntry;
+PlayerEntry runtime_players[kRows];
+const Player* players_of[kSlots];
+u32 player_held(u32 type);
 bool tables_ready;
 void tables_start() {
     if (tables_ready) return;
@@ -1114,7 +1146,12 @@ void tables_start() {
     for (u32 i = 0; i < sdk_lfo_machine_count && lfo < kRows; ++i) runtime_lfo[lfo++] = sdk_lfo_machines[i];
     for (const CompanionMachine* m = sdk_companion_machines; m->id && companion_count < kRows; ++m)
         runtime_companions[companion_count++] = *m;
+    u32 players = 0;
+    for (u32 i = 0; i < sdk_player_count && players < kRows; ++i) runtime_players[players++] = sdk_players[i];
     opxy::platform::barrier();
+    sdk_players = runtime_players;
+    sdk_player_count = players;
+    sdk_player_held = player_held;
     sdk_synth_controls = runtime_controls;
     sdk_lfo_machines = runtime_lfo;
     sdk_companion_machines = runtime_companions;
@@ -1177,11 +1214,27 @@ int (*const kReady[kSlots])() = XYMOD_ALL(slot_ready);
 int (*const kRecordReady[kSlots])() = XYMOD_ALL(slot_record_ready);
 const char* (*const kNames[kSlots])(u32) = XYMOD_ALL(slot_name);
 bool (*const kFormats[kSlots])(u32, opxy::i32, char*) = XYMOD_ALL(slot_format);
+template <u32 K> const Player* slot_player() { return players_of[K]; }
+const PlayerEntry kPlayerEntries[kSlots] = XYMOD_ALL(slot_player);
+// Whether a player slot's type is a player the base or another slot already has (players.cpp player_owned).
+bool player_taken(u32 type) {
+    for (u32 i = 0; i < sdk_player_count; ++i) {
+        const Player* p = sdk_players[i].player();
+        if (p && p->type() == type) return true;
+    }
+    return false;
+}
+// Whether track's player object (stock's table 84efc768, players.cpp) is slot k's: its method table, on the GUI role.
+bool player_on(u32 k, u32 track) {
+    if (!players_of[k] || track >= 16) return false;
+    void* object = *reinterpret_cast<void* const volatile*>(0x84efc768 + 4 * track);
+    return object && *static_cast<const void* const* const*>(object) == players_of[k]->vtable;
+}
 
 // A registered slot's rows. A slot that did not load keeps its companion row (its numbers)
 // and, on the GUI, its control row (its page explains why).
 void add_rows(u32 k, const Placed& o, bool registered) {
-    if (!registered) return;
+    if (!registered || slots[k].player) return;
     const Slot& s = slots[k];
     const char* engine = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
     if (companion_count < kRows) {
@@ -1302,6 +1355,11 @@ void path_of(const Slot& s, Path& path) {
 }
 void register_slot(u32 k) {
     Slot& s = slots[k];
+    if (s.player) {  // the sequencer, and so every player, runs on the GUI role: nothing here
+        s.reason = 0;
+        emit(put(put(put(put(put(0, "slot ", k), " "), s.id), " player=", s.engine), " gui role only"));
+        return;
+    }
     Path path;
     path_of(s, path);
     const u32 started = sdk_voice_ticks();
@@ -1479,7 +1537,7 @@ u32 named_slots() {
     u32 named = 0;
     for (u32 track = 0; track < 8; ++track)
         for (u32 k = 0, e = engine_at(track); k < slot_count; ++k)
-            if (!slots[k].effect && slots[k].engine == e) named |= 1u << k;
+            if (synth(slots[k]) && slots[k].engine == e) named |= 1u << k;
     for (u32 k = 0; k < slot_count; ++k)
         if (slots[k].effect && sends_name(slots[k].engine)) named |= 1u << k;
     return named;
@@ -1625,7 +1683,7 @@ void status() {
     for (u32 k = 0; k < slot_count; ++k) {
         u32 tracks = 0;
         for (u32 track = 0; track < 8; ++track)
-            if (opxy::platform::track_engine(track) == slots[k].engine) tracks |= 1u << track;
+            if (synth(slots[k]) ? opxy::platform::track_engine(track) == slots[k].engine : player_on(k, track)) tracks |= 1u << track;
         if (tracks == shown_tracks[k] && seen_word[k] == shown[k]) continue;
         shown_tracks[k] = tracks;
         const u32 w = shown[k] = seen_word[k];
@@ -1937,8 +1995,10 @@ char* construct_page(char* state, u32 page) {
 // part when it can be drawn, register its page and then its record (as a built-in synth's
 // screen comes first), then its rows.
 u32 gui_ticks;
+void gui_player(u32 k);
 void gui_slot(u32 k) {
     Slot& s = slots[k];
+    if (s.player) return gui_player(k);
     char path[sizeof kFolder + 1 + 16 + 8];
     u32 n = 0;
     for (const char* c = kFolder; *c;) path[n++] = *c++;
@@ -2010,10 +2070,65 @@ void gui_slot(u32 k) {
     emit(put(put(at, " screen=", static_cast<u32>(page)), result < 0 ? " registered=-" : " registered=",
              result < 0 ? static_cast<u32>(-result) : result));
 }
+// A note player's slot (feasibility, open-xy#36): its file read and checked as any other's, its unit placed in this
+// role's area for good (place), then its entry called with the line's type, which answers its Player record, and
+// a row for it appended to the players table, where every players.cpp lookup (factory, project load, names, menu,
+// turns) finds it as a built-in player. No page of its own: the stock Maestro page shows its first four controls.
+// A type outside stock's free 6..31 or one already owned is refused (18).
+void gui_player(u32 k) {
+    Slot& s = slots[k];
+    Path path;
+    path_of(s, path);
+    const u32 started = sdk_voice_ticks();
+    Placed o = {};
+    u32 reason = 22;  // turned off
+    stages_start();
+    prefix_bytes = 0;
+    if (s.off) {
+    } else if (File* file = file_open(path, "rb")) {
+        reason = place(s, file, o);
+        file_close(file);
+    } else {
+        reason = 1;  // no file
+    }
+    const u32 ticks = sdk_voice_ticks() - started;
+    gui_ticks += ticks;
+    const Player* p = nullptr;
+    if (!reason) {
+        cursor = o.end;
+        for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
+        if (s.engine < 6 || s.engine > 31 || player_taken(s.engine)) reason = 18;
+    }
+    if (!reason) {
+        p = reinterpret_cast<const Player* (*)(u32)>(static_cast<Address>(o.gui.entries[0]))(s.engine);
+        if (!p || p->type() != s.engine || !p->vtable) reason = 13;
+    }
+    if (!reason && sdk_player_count >= kRows) reason = 19;
+    if (!reason) {
+        players_of[k] = p;
+        runtime_players[sdk_player_count] = kPlayerEntries[k];
+        opxy::platform::barrier();
+        ++sdk_player_count;
+        // players.cpp's per-frame work for every player (octaves, Shift), which a built-in player's page installs.
+        if (sdk_player_substitute && !sdk_screen_substitute) sdk_screen_substitute = sdk_player_substitute;
+        s.registered = 1;
+    }
+    s.reason = reason;
+    u32 at = put(put(put(put(put(0, "gui slot ", k), " "), s.id), " player=", s.engine), " ms=", ticks * 328 / 1000);
+    if (reason) {
+        at = put(put(put(put(at, " failed reason=", reason), " shows="), s.id), ": ");
+        emit(put(at, kMessages[reason & 31]));
+        return;
+    }
+    at = put(put(put(at, " name="), p->name), " type=", p->type());
+    at = put(hex(put_stages(at, prefix_bytes), " at=", o.gui.at), " part=", o.gui.end - o.gui.at);
+    emit(put(put(put(at, " imports=", o.gui.imports), " fixups=", o.gui.fixups), " players=", sdk_player_count));
+}
 // Again at a later screen initializer (stock clears and refills its records): the same
 // page and record, from what the first one read.
 void gui_reregister(u32 k) {
     Slot& s = slots[k];
+    if (s.player) return;  // the players table keeps it (gui_player)
     if (s.effect) sdk_register_effect(&s.record);
     else if (sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
 }
@@ -2119,7 +2234,7 @@ bool presets_noted;
 int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {
     if (k >= slot_count) return 0;
     const Slot& s = slots[k];
-    if (s.off || s.effect || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;
+    if (s.off || !synth(s) || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;
     if (id) *id = s.id;
     if (engine) *engine = s.engine;
     if (factory) *factory = kFactories[k];
@@ -2318,7 +2433,7 @@ void sdk_loader_event(u32 kind) {
 // too, so its page can say why), -1 to refuse it.
 int sdk_loader_catalog(const void* name, u32 id) {
     for (u32 k = 0; k < slot_count; ++k)
-        if (!slots[k].effect && static_cast<int>(slots[k].registered) >= 1 && sdk_name_matches(&slots[k].record, name)) {
+        if (synth(slots[k]) && static_cast<int>(slots[k].registered) >= 1 && sdk_name_matches(&slots[k].record, name)) {
             const bool admitted = id == slots[k].engine && ready_of(k) == 1;
             note_catalog(k, id, admitted);
             return admitted ? 1 : -1;
@@ -2332,16 +2447,20 @@ int sdk_loader_catalog(const void* name, u32 id) {
 // number is an effect slot's only while the slot can play: registered from a file that checked
 // (or, when the list is read before the GUI role's slots are, an enabled line whose file
 // opens). Every other entry, and the other lists the routine reads, reach stock unchanged.
-const u32 kFxList = 0x08038028, kListInsert = 0x8d5bd928;
+// The same routine reads seq_types into the player list (08038c04 from 8d4e1154, the list the player menu shows and
+// the player page names), where an entry's number is its stock type + 4: a player slot's entry stays likewise.
+const u32 kFxList = 0x08038028, kSeqList = 0x080380c4, kListInsert = 0x8d5bd928;
 u32 sdk_loader_fx_list(void* list, const void* name, u32 id) {
-    if (static_cast<u32>(reinterpret_cast<Address>(list)) == kFxList) {
+    const u32 which = static_cast<u32>(reinterpret_cast<Address>(list));
+    if (which == kFxList || which == kSeqList) {
+        const bool players = which == kSeqList;
         if (!index_read) {
             start_log();
             read_index();
         }
         for (u32 k = 0; k < slot_count; ++k) {
             const Slot& s = slots[k];
-            if (!s.effect || s.engine != id) continue;
+            if (players ? !s.player || s.engine + 4 != id : !s.effect || s.engine != id) continue;
             bool admitted;
             if (gui_loaded) {
                 admitted = static_cast<int>(s.registered) >= 1 && !s.reason && audio_reason(k) != 1;
@@ -2352,17 +2471,36 @@ u32 sdk_loader_fx_list(void* list, const void* name, u32 id) {
                 if (file) file_close(file);
                 admitted = file != nullptr;
             }
-            u32 at = put(put(put(put(0, "fx-list t=", sdk_voice_ticks()), " slot=", k), " "), s.id);
-            emit(put(put(put(at, " effect=", id), " gui-loaded=", gui_loaded), admitted ? " admitted" : " refused"));
+            u32 at = put(put(put(put(0, players ? "player-list t=" : "fx-list t=", sdk_voice_ticks()), " slot=", k), " "), s.id);
+            emit(put(put(put(at, players ? " id=" : " effect=", id), " gui-loaded=", gui_loaded), admitted ? " admitted" : " refused"));
             if (!admitted) return 0;
             break;
         }
     }
     return stock<u32(void*, const void*, u32)>(kListInsert)(list, name, id);
 }
+// The project-load guard's question for a type no player owns (players.cpp sdk_player_keep, either role): 1 when an
+// index line names it as a player, whether or not its file loaded, so the project keeps the type (stock would make it
+// Arpeggio and save that). The index is read here if the guard asks first.
+namespace {
+u32 held_noted;
+u32 player_held(u32 type) {
+    if (!index_read) {
+        start_log();
+        read_index();
+    }
+    for (u32 k = 0; k < slot_count; ++k)
+        if (slots[k].player && slots[k].engine == type) {
+            if (!(held_noted >> k & 1)) record(kHeld, k, type);  // once per slot
+            held_noted |= 1u << k;
+            return 1;
+        }
+    return 0;
+}
+}
 int sdk_loader_owned(u32 page) {
     for (u32 k = 0; k < slot_count; ++k)
-        if (!slots[k].effect && slots[k].page == page && static_cast<int>(slots[k].registered) >= 1) return ready_of(k) == 1;
+        if (synth(slots[k]) && slots[k].page == page && static_cast<int>(slots[k].registered) >= 1) return ready_of(k) == 1;
     return 0;
 }
 // The preset check (startup.cpp.in sdk_engine_installed): 1 for the name of every enabled
@@ -2400,7 +2538,7 @@ int sdk_loader_installed(const void* name) {
 void sdk_loader_project(void* project) {
     u32 mask = 0;
     for (u32 k = 0; k < slot_count; ++k)
-        if (uses(static_cast<const unsigned char*>(project), slots[k].engine)) mask |= 1u << k;
+        if (synth(slots[k]) && uses(static_cast<const unsigned char*>(project), slots[k].engine)) mask |= 1u << k;
     record(kProject, mask, sdk_companion_outcome);
     format_events();
     save(true);

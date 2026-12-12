@@ -30,10 +30,12 @@ TEMPLATE = 'loadable.cpp.in'
 EXPORTS = json.loads((ROOT / 'sdk/abi/exports.json').read_text(encoding='utf-8'))
 ABI_MAJOR, ABI_MINOR = EXPORTS['abi']
 EXPORT_NAMES = tuple(EXPORTS['exports'])
+BASE_EXPORTS = 7  # ABI 1.0's; the rest (1.1) are players.cpp's, present only with the players service
 MAGIC, STANDARD, DEVICE = b'XYMD', 3, b'OPXY'
 KIND_SYNTH = 1
 KIND_EFFECT = 2  # a send effect (feasibility, trappar/open-xy#36): registered in the effect table
-KINDS = (KIND_SYNTH, KIND_EFFECT)
+KIND_PLAYER = 5  # a note player (feasibility, trappar/open-xy#36): a GUI part only, in the players table
+KINDS = (KIND_SYNTH, KIND_EFFECT, KIND_PLAYER)
 STOCK_OS = 0x00010201  # the one stock OS a part built here may call (draft 1 implementation choice)
 # magic standard header-bytes file-bytes crc abi-major abi-minor device stock-os kind id version flags
 # section-count section-table
@@ -87,6 +89,9 @@ REQUEST_SECTIONS = (('.oxl_voices', VOICES), ('.oxl_shared', SHARED))
 ENTRIES = ('factory', 'parameter_name')  # the audio part's entry table (draft 1 implementation choice)
 # An effect's: fx_object.cpp.in's factory (constructs in place in stock's 480-byte slot) and names.
 FX_ENTRIES = ('fx_factory', 'fx_parameter_name')
+# A player's GUI part (player_object.cpp.in, loaded variant: adapters.generate_player_object): one entry,
+# player_load(type), which sets the type the index gives it and answers its Player record.
+PLAYER_ENTRIES = ('player_load',)
 GUI_ENTRIES = ('display_reset', 'display_render', 'display_validate')  # the GUI part's (display_binding.cpp)
 # Why the GUI role drew a loaded machine's generic page instead of its GUI part (the log's
 # `display=generic reason=`); 13-17 are the part's placement refusals (REASONS).
@@ -166,12 +171,14 @@ def loaded(m):
 
 def is_body(m, step):
     """A loadable machine's objects that make its audio part instead of the base."""
-    return loaded(m) and (step in ('voice', 'fx_object') or step.startswith(('source:', 'native:')))
+    return loaded(m) and m.kind != 'player' and (step in ('voice', 'fx_object') or step.startswith(('source:', 'native:')))
 
 
 def is_gui_part(m, step):
-    """A loadable machine's object that makes its GUI part: its display unit."""
-    return loaded(m) and step == 'display'
+    """A loadable machine's object that makes its GUI part: its display unit, or a player's whole unit
+    (it runs on the GUI processor's sequencer)."""
+    return loaded(m) and (step == 'display' or (m.kind == 'player' and (step == 'player_object' or
+                                                                          step.startswith('native:'))))
 
 
 def in_file(m, step):
@@ -188,8 +195,10 @@ def disqualified(m):
     from .definitions import device_identity
     if m.kind == 'effect':
         return effect_disqualified(m)
+    if m.kind == 'player':
+        return player_disqualified(m)
     if m.kind != 'synth':
-        return 'not a synth or a send effect'
+        return 'not a synth, a send effect or a note player'
     definition = m.definition
     if definition['resources'].get('trackControl'):
         return 'a track control service (resources.trackControl)'
@@ -225,12 +234,33 @@ def effect_disqualified(m):
     return None
 
 
+# The player options that link a service the base calls per player (players.hpp): not carried yet.
+PLAYER_OPTIONS = ('trackInstrument', 'controlUpdates', 'lifecycle', 'saveShift', 'shiftButtons', 'projectState',
+                  'projectStateBytes', 'stateExtraBytes', 'patternLoop', 'globalState', 'encoderTurns', 'runAfterReset',
+                  'timedStep')
+
+
+def player_disqualified(m):
+    """Why a note player cannot be loadable (feasibility, trappar/open-xy#36): one using an optional
+    player service (lifecycle, project state, loops, global state, buttons, turns, track instrument),
+    or two pages (its second page needs its own page, which a loaded player does not carry yet: the
+    stock Maestro page stands in for it)."""
+    from .definitions import paged
+    resources = m.definition['resources']
+    used = [k for k in PLAYER_OPTIONS if resources.get(k)]
+    if used:
+        return 'an optional player service (' + ', '.join(used) + ')'
+    if paged(m.definition):
+        return 'two pages (its own page is not carried yet)'
+    return None
+
+
 def kind_of(m):
-    return KIND_EFFECT if m.kind == 'effect' else KIND_SYNTH
+    return {'effect': KIND_EFFECT, 'player': KIND_PLAYER}.get(m.kind, KIND_SYNTH)
 
 
 def entries_of(m):
-    return FX_ENTRIES if m.kind == 'effect' else ENTRIES
+    return {'effect': FX_ENTRIES, 'player': PLAYER_ENTRIES}.get(m.kind, ENTRIES)
 
 
 def check_imports(m, bodies, part='audio'):
@@ -305,7 +335,10 @@ def generate(directory, machines, root, area_limit=0, preload=False, period=0):
     require(type(preload) is bool, 'Preload must be a boolean')
     check_period(period)
     folder = folder_of(root)
-    declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_NAMES)]
+    # The player exports (ABI 1.1) are weak: a base without the players service has none (0), and the
+    # runtime refuses a part importing an export the base lacks (16).
+    declarations = [f'void sdk_export_{k}() __asm__("{name}"){" __attribute__((weak))" if k >= BASE_EXPORTS else ""};'
+                    for k, name in enumerate(EXPORT_NAMES)]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
                   STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1, AREA_LIMIT=area_limit,
@@ -1072,8 +1105,8 @@ def parse_index(data, slots=SLOTS):
         if not line:
             continue
         tokens = re.split(rb'[ \t]+', line)
-        effect = len(tokens) == 5 and tokens[4] == b'effect'
-        if effect:
+        kind = tokens[4].decode('latin-1') if len(tokens) == 5 and tokens[4] in (b'effect', b'player') else None
+        if kind:
             tokens = tokens[:4]
         if len(tokens) != 4 or not ID.fullmatch(tokens[0].decode('latin-1')) or tokens[3] not in (b'on', b'off') or \
                 not all(NUMBER.fullmatch(t) and 1 <= int(t) <= 255 for t in tokens[1:3]):
@@ -1087,12 +1120,12 @@ def parse_index(data, slots=SLOTS):
         if len(enabled) == slots:
             problems.append((number, 'no free slot'))
             continue
-        enabled.append((number, id, int(tokens[1]), int(tokens[2]), tokens[3] == b'on', *(('effect',) if effect else ())))
+        enabled.append((number, id, int(tokens[1]), int(tokens[2]), tokens[3] == b'on', *((kind,) if kind else ())))
     return enabled, problems
 
 
 def write_index(lines):
-    """machines.txt from (id, engine, page, enabled[, 'effect']) rows."""
+    """machines.txt from (id, engine, page, enabled[, 'effect' | 'player']) rows."""
     text = ''.join(f'{id} {engine} {page} {"on" if on else "off"}{"".join(" " + k for k in kind)}\n'
                    for id, engine, page, on, *kind in lines)
     require(parse_index(text.encode('ascii'))[1] == [], 'Malformed index')
@@ -1121,6 +1154,34 @@ def pack_machine(m, part, gui=None):
                 (b'META', encode_meta({'name': getattr(m, 'name', m.id), 'description': getattr(m, 'description', ''),
                                        'packer': 'open-xy tooling/loadable.py', 'abi': f'{ABI_MAJOR}.{ABI_MINOR}'}))]
     return pack(m.id, sections, flags=HAS_GUI_PART if gui else 0, kind=kind_of(m))
+
+
+def pack_player(m, gui):
+    """A note player's file (feasibility, trappar/open-xy#36): kind 5, no audio part, its whole unit as
+    GUIP (one entry, player_load); DESC carries its parameters for the logs."""
+    sections = [(b'IDNT', encode_idnt(m.native_name)), (b'DESC', encode_desc(m.definition)), (b'REQS', encode_reqs([])),
+                (b'NEED', encode_strings([])), (b'GUIP', encode_part(gui)),
+                (b'META', encode_meta({'name': getattr(m, 'name', m.id), 'description': getattr(m, 'description', ''),
+                                       'packer': 'open-xy tooling/loadable.py', 'abi': f'{ABI_MAJOR}.{ABI_MINOR}'}))]
+    return pack(m.id, sections, kind=KIND_PLAYER)
+
+
+def link_player(directory, tools, execute, m, gui_objects, address, gui_room, exports):
+    """A note player's file (pack_player) from its unit, and a summary; checks that placing its GUIP at
+    `address` reproduces the link."""
+    directory = Path(directory)
+    gui = link_part(directory, tools, execute, f'{m.id}.gui', [directory / o for o in gui_objects],
+                    directory / 'module.elf', address, gui_room, exports, [f'{m.prefix}_{e}' for e in PLAYER_ENTRIES])
+    data = pack_player(m, gui)
+    f = unpack(data)
+    part = next(d for t, d, _w in f['sections'] if t == b'GUIP')
+    shown = place_part(part, address, address + 0x1000000, exports, [], f['stock_os'], len(PLAYER_ENTRIES))
+    require(shown['at'] == address and shown['image'] == gui['linked'], f'{m.id}: placing the player part does not reproduce its link')
+    summary = dict(gui=dict(image_bytes=len(gui['image']), bss_bytes=gui['bss'], align=gui['align'],
+                            imports=[EXPORT_NAMES[i] for i in gui['imports']], fixups=len(gui['fixups'])),
+                   file_bytes=len(data), used_bytes=shown['end'] - address)
+    (directory / f'{m.id}{EXTENSION}').write_bytes(data)
+    return data, gui['linked'], summary
 
 
 def without_gui(data, id=None, name=None):

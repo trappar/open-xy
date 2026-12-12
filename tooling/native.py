@@ -713,6 +713,8 @@ def plan(machines, profile=None):
     for m in machines:
         if loadable.loaded(m) and m.kind == 'effect':  # its audio part only: it shows on stock's FX page
             steps = ('fx_object',)
+        elif loadable.loaded(m) and m.kind == 'player':  # its GUI part only: the sequencer runs on the GUI processor
+            steps = ('player_object',)
         elif loadable.loaded(m):  # its audio part, then its GUI part (display); the base holds nothing of it
             steps = ('voice', *('source:' + s for s in m.sources), 'display')
         elif m.kind in ('synth', 'drum'):
@@ -1256,7 +1258,8 @@ def link(directory, tools, profile, definitions, machines, selected, name='modul
     definitions = {**definitions, **absent_numbers(absent), **data_symbols(profile, used)}
     # A loadable machine is numbered by the device's index, never by the base.
     definitions = {k: v for k, v in definitions.items()
-                   if not any(loadable.loaded(m) and k in (m.prefix + '_engine_id', m.prefix + '_page_id') for m in machines)}
+                   if not any(loadable.loaded(m) and k in (m.prefix + '_engine_id', m.prefix + '_page_id', m.prefix + '_player_id')
+                              for m in machines)}
     # The l2_loader capability's records are the module's last initialised data (tooling/l2_loader.py): their object
     # is the link's last, so nothing of code or constant data moves when they grow.
     loader = [l2_loader.RECORDS_OBJECT] if l2_loader.SERVICE in used else []
@@ -1672,11 +1675,18 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
         # The loadable area: the rest of the module region, from the module's end.
         address = -(-symbols['sdk_loadable_area_start']['value'] // loadable.LINE) * loadable.LINE
         area = symbols['sdk_loadable_area_end']['value'] - address
-        exports = [symbols[name]['value'] for name in loadable.EXPORT_NAMES]
+        exports = [symbols[name]['value'] if name in symbols else 0 for name in loadable.EXPORT_NAMES]  # weak: 0 when absent
         index = []
         for m in sorted((m for m in linked if loadable.loaded(m)), key=loadable.loaded):
             objects = [name for name, owner, step in plan([m], profile) if loadable.is_body(owner, step)]
             gui_objects = [name for name, owner, step in plan([m], profile) if loadable.is_gui_part(owner, step)]
+            if m.kind == 'player':  # a GUI part only (feasibility, trappar/open-xy#36), numbered by its player type
+                data, image, summary = loadable.link_player(directory, tools, execute, m, gui_objects, address,
+                                                            gui_rooms[m.id], exports)
+                summary.update(engine=m.identity['player'], page=m.identity['page'])
+                index.append((m.id, summary['engine'], summary['page'], True, 'player'))
+                bodies[m.id] = data, summary
+                continue
             data, image, summary = loadable.link_body(directory, tools, execute, m, objects, address, rooms[m.id], exports,
                                                       gui_objects, gui_rooms.get(m.id, 0))
             # The index numbers it by the layout (the manager's rule; docs/loadable-standard.md section 5).
