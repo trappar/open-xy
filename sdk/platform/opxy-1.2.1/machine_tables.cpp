@@ -53,6 +53,7 @@ u32 sdk_control_machine_count = 0;
 const PlayerEntry* sdk_players = nullptr;
 u32 sdk_player_count = 0;
 u32 (*sdk_player_held)(u32) = nullptr;
+const char* (*sdk_player_held_id)(u32) = nullptr;
 const DrumMachine* sdk_drum_machines = nullptr;
 u32 sdk_drum_machine_count = 0;
 const DrumModelEdit* sdk_drum_model_edits = nullptr;

@@ -715,8 +715,8 @@ def plan(machines, profile=None):
             steps = ('fx_object',)
         elif loadable.loaded(m) and m.kind == 'player':  # its GUI part only: the sequencer runs on the GUI processor
             steps = ('player_object',)
-        elif loadable.loaded(m) and m.kind == 'sample':  # its audio part only: the stock sampler page stands in
-            steps = ('sample_voice',)
+        elif loadable.loaded(m) and m.kind == 'sample':  # its audio part, and its own screen's display as its GUI part
+            steps = ('sample_voice', *(('display',) if m.display != 'stock' else ()))
         elif loadable.loaded(m):  # its audio part, then its GUI part (display); the base holds nothing of it
             steps = ('voice', *('source:' + s for s in m.sources), 'display')
         elif m.kind in ('synth', 'drum'):
@@ -1693,9 +1693,9 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
                                                       gui_objects, gui_rooms.get(m.id, 0))
             # The index numbers it by the layout (the manager's rule; docs/loadable-standard.md section 5).
             effect, sample = m.kind == 'effect', m.kind == 'sample'
-            # A sample engine's page is its stock sampler's (its own screen is not carried yet).
+            # A sample engine's line names its own screen's page when it has one (its record keeps the stock sampler's, 2).
             summary.update(engine=m.identity['effect' if effect else 'engine'],
-                           page=m.sample_page if sample else m.identity['page'])
+                           page=m.sample_page if sample and m.display == 'stock' else m.identity['page'])
             index.append((m.id, summary['engine'], summary['page'], True,
                           *(('effect',) if effect else ('sample',) if sample else ())))
             # Its audio entry's stack, within the body (calls into the base's runtime are leaves).

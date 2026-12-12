@@ -256,6 +256,8 @@ void player_kept_install_words(u32 track, u32 type, const i32* words);
 u8* player_kept_pool(u32 track, u32& size);
 // The track's slot (its lifecycle words' writing count marks a build in progress).
 void* player_track_slot(u32 track);
+// Feasibility (own pages and state): the held type whose stand-in is the track's player, else 0 (players.cpp).
+u32 player_held_on(u32 track);
 }}
 
 extern "C" {
@@ -265,6 +267,9 @@ extern opxy::u32 sdk_player_count __asm__("sdk_player_count");
 // Feasibility (open-xy#36): set by the loadable runtime, 1 for a type an index line names as a player whose
 // file did not load (absent, refused or turned off), so a project that uses it keeps the type; null without one.
 extern opxy::u32 (*sdk_player_held)(opxy::u32) __asm__("sdk_player_held");
+// Feasibility (own pages and state): the machine ID of a held type (above), so the project service keeps a held
+// player's saved bytes for its track and writes them again at each save; null without one.
+extern const char* (*sdk_player_held_id)(opxy::u32) __asm__("sdk_player_held_id");
 // saveShift: the routing-mode method (+0x0c) of a player whose shift row is its
 // parameter words 4..7. It answers 0 as every player's does; the service's turn
 // entry knows such a player by it (player_lifecycle.cpp).

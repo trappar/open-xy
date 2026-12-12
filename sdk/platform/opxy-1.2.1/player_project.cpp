@@ -65,6 +65,15 @@ void sdk_player_project_part(opxy::u32 part) __asm__("sdk_player_project_part");
 void sdk_player_project_kept(opxy::u32 track, const char* id, opxy::u32 length) __asm__("sdk_player_project_kept");
 void sdk_player_project_words() __asm__("sdk_player_project_words");
 void sdk_player_project_install() __asm__("sdk_player_project_install");
+// Feasibility (own pages and state): a line in the loader's log for each entry saved, staged and restored (what:
+// 1 save, 2 staged, 3 restored, 4 kept for a held player), when the loadable runtime is linked.
+void sdk_loader_note_state(opxy::u32 what, opxy::u32 track, opxy::u32 type, opxy::u32 count, const opxy::u8* bytes)
+    __asm__("sdk_loader_note_state") __attribute__((weak));
+}
+namespace {
+void note_state(opxy::u32 what, opxy::u32 track, opxy::u32 type, opxy::u32 count, const opxy::u8* bytes) {
+    if (sdk_loader_note_state) sdk_loader_note_state(what, track, type, count, bytes);
+}
 }
 
 namespace opxy { namespace platform { namespace player_project {
@@ -499,6 +508,16 @@ u32 kept_object(void* file, u32 room, bool& opened) {
     return total;
 }
 
+// Feasibility (own pages and state): the ID of the held player whose stand-in is the track's player, when the track
+// holds bytes its project gave that player (pending until a build, or kept since); else null.
+const char* held_entry(u32 track) {
+    const u32 type = sdk_player_held_id ? player_held_on(track) : 0;
+    if (!type) return nullptr;
+    const Entry& e = entries[track];
+    if ((e.stage != kPending && e.stage != kSaved) || e.type != type || !e.count) return nullptr;
+    return sdk_player_held_id(type);
+}
+
 // Any copy a track keeps of a player declaring projectState that is not its own.
 bool any_kept() {
     for (u32 track = 0; track < kTracks; ++track)
@@ -531,8 +550,9 @@ u32 sdk_player_project_size() {
         void* object;
 #ifdef OPXY_PLAYER_PROJECT_SIZES
         if (const Player* p = pp::saved_player(track, &object)) ++tracks, entries += pp::entry_bytes(pp::room_of(p));
+        else if (pp::held_entry(track)) ++tracks, entries += pp::entry_bytes(pp::kBytes);
 #else
-        if (pp::saved_player(track, &object)) ++tracks;
+        if (pp::saved_player(track, &object) || pp::held_entry(track)) ++tracks;
 #endif
     }
     // With no track entry, the section still holds the tracks' kept copies, if any fit.
@@ -566,7 +586,21 @@ void sdk_player_project_write(void* file) {
     for (u32 track = 0; track < kTracks; ++track) {
         void* object;
         const Player* p = pp::saved_player(track, &object);
-        if (!p) continue;
+        if (!p) {
+            // A held player (its file absent): the bytes its project gave the track, written again under its ID.
+            if (const char* id = pp::held_entry(track)) {
+                pp::Entry& e = pp::entries[track];
+                w.put(written++ ? pp::kNext : opened ? pp::kTracksOpen : pp::kOpen);
+                w.byte(static_cast<char>('0' + track));
+                w.put(pp::kKey);
+                w.put(id);
+                w.put(pp::kStateKey);
+                w.base64(e.bytes, e.count);
+                w.put(pp::kEndEntry);
+                note_state(1, track, e.type, e.count, e.bytes);
+            }
+            continue;
+        }
         pp::Entry& e = pp::entries[track];
         const bool last = e.stage == pp::kSaved && e.type == p->type();  // the bytes last kept
         const opxy::u8* bytes;
@@ -601,6 +635,7 @@ void sdk_player_project_write(void* file) {
         w.put(pp::kStateKey);
         w.base64(bytes, count);
         w.put(pp::kEndEntry);
+        note_state(1, track, p->type(), count, bytes);
     }
     if (written) w.put(pp::kClose);
     else if (opened) w.put(pp::kNoTracks);
@@ -798,6 +833,17 @@ void sdk_player_project_end(u32 ok) {
 #endif
             e.type = p->type();
             e.stage = pp::kStaged;
+            note_state(2, static_cast<u32>(&e - pp::entries), e.type, e.count, OPXY_ENTRY_BYTES(e, static_cast<u32>(&e - pp::entries)));
+            return;
+        }
+    }
+    // A held player's (its file absent): staged under its type, so the stand-in's track keeps the bytes.
+    for (u32 type = 6; sdk_player_held_id && type < 32 && e.count <= pp::kBytes; ++type) {
+        const char* id = player_owned(type) ? nullptr : sdk_player_held_id(type);
+        if (id && pp::same_id(e, id)) {
+            e.type = type;
+            e.stage = pp::kStaged;
+            note_state(2, static_cast<u32>(&e - pp::entries), e.type, e.count, e.bytes);
             return;
         }
     }
@@ -878,6 +924,11 @@ void sdk_player_project_restore(u32 track, u32 type, void* object) {
     pp::Entry& e = pp::entries[track];
     if (e.stage == pp::kSaved && (e.type != type || !object)) e.stage = pp::kEmpty;  // another player
     if (e.stage != pp::kPending) return;
+    if (e.type == type && object && opxy::platform::player_held_on(track) == type) {
+        e.stage = pp::kSaved;  // a held player's stand-in: the bytes stay the track's, written again at each save
+        note_state(4, track, type, e.count, e.bytes);
+        return;
+    }
     e.stage = pp::kEmpty;
     if (e.type != type || !object) return;
     const Player* p = player_owned(type);
@@ -887,4 +938,5 @@ void sdk_player_project_restore(u32 track, u32 type, void* object) {
     __builtin_memset(player_state(object), 0, opxy::player::state_bytes);
     if (p->saved->load(player_state(object), OPXY_ENTRY_BYTES(e, track), e.count)) e.stage = pp::kSaved;
     else __builtin_memset(player_state(object), 0, opxy::player::state_bytes);
+    note_state(e.stage == pp::kSaved ? 3 : 5, track, type, e.count, OPXY_ENTRY_BYTES(e, track));
 }

@@ -63,6 +63,9 @@ REQUEST = struct.Struct('<BBHIII')  # role purpose 0 bytes alignment 0
 DESC_HEAD = struct.Struct('<8I')  # record-flag peak flags hide-pages parameters head-bytes parameter-bytes choices
 # DESC 1.2 appends two head words: the display record's offset in DESC and its bytes (0, 0: none).
 DESC_TAIL = struct.Struct('<2I')
+# DESC 1.3 (own pages, feasibility): a sample engine's own screen adds one word after the tail, its four stockShift
+# codes (synth_controls.hpp stock_shift), so its control row gives Shift + those encoders to the stock sampler page.
+DESC_SHIFT = struct.Struct('<4B')
 # The display record (DESC 1.2): what the GUI role's run-time renderer needs to draw a GUI
 # part's frames on the machine's own artwork: record bytes, the display budget (paths,
 # points, nodes, texts, palette), flags, the frame's bytes (draw::Frame, from the budget),
@@ -95,7 +98,7 @@ FX_ENTRIES = ('fx_factory', 'fx_parameter_name')
 SAMPLE_ENTRIES = ('factory', 'parameter_name', 'sample_engine')
 # A player's GUI part (player_object.cpp.in, loaded variant: adapters.generate_player_object): one entry,
 # player_load(type), which sets the type the index gives it and answers its Player record.
-PLAYER_ENTRIES = ('player_load',)
+PLAYER_ENTRIES = ('player_load', 'player_screen')
 GUI_ENTRIES = ('display_reset', 'display_render', 'display_validate')  # the GUI part's (display_binding.cpp)
 # Why the GUI role drew a loaded machine's generic page instead of its GUI part (the log's
 # `display=generic reason=`); 13-17 are the part's placement refusals (REASONS).
@@ -248,7 +251,7 @@ SAMPLE_OPTIONS = ('padSettings', 'drumControls', 'sliceTiming', 'sampleAnalysis'
 def sample_disqualified(m):
     """Why a sample engine cannot be loadable (feasibility, trappar/open-xy#36): one forking the drum sampler,
     or declaring a sample service with callbacks (pad settings, drum controls, slice timing, analysis). Its own
-    screen and stockShift are not carried yet: the stock sampler page stands in, as when it has none."""
+    screen (resources.display) is its GUI part and stockShift is in its DESC (own pages, feasibility)."""
     from . import audio_telemetry
     if m.sample_page != 2:
         return 'it forks the drum sampler (only the sampler is carried yet)'
@@ -260,8 +263,10 @@ def sample_disqualified(m):
     return None
 
 
-# The player options that link a service the base calls per player (players.hpp): not carried yet.
-PLAYER_OPTIONS = ('trackInstrument', 'controlUpdates', 'lifecycle', 'saveShift', 'shiftButtons', 'projectState',
+# The player options that link a service the base calls per player (players.hpp): not carried yet. lifecycle and
+# projectState (with the default room) are (own pages and state, feasibility): the base links their services for a
+# loadable player that declares them, and finds the player through its row in the players table.
+PLAYER_OPTIONS = ('trackInstrument', 'controlUpdates', 'saveShift', 'shiftButtons',
                   'projectStateBytes', 'stateExtraBytes', 'patternLoop', 'globalState', 'encoderTurns', 'runAfterReset',
                   'timedStep')
 
@@ -565,7 +570,7 @@ def encode_idnt(name, author='', licence='', home=''):
     return pad4(out)
 
 
-def encode_desc(definition, record_flag=0, artwork=None):
+def encode_desc(definition, record_flag=0, artwork=None, sample_screen=False):
     """DESC 1.2: the record's flag, the output peak, flags (1 stereo, 2 release callback,
     4 press, 8 paged), the hidden-pages mask, the display record's place, then a PARAMETER
     record per parameter, the pool of enum choices and (with `artwork`, (ID stem, file
@@ -579,6 +584,11 @@ def encode_desc(definition, record_flag=0, artwork=None):
         (4 if definition.get('press') else 0) | (8 if paged(definition) else 0)
     mask = hidden_pages(definition)
     following = control_cycles(definition) or list(range(8))
+    count = len(parameters)
+    if sample_screen:  # as a built-in sample engine's own screen pages its controls (adapters.synth_control_row)
+        from .definitions import stock_shift_codes
+        following = [(i + 4) % 8 if count > 4 and (i + 4) % 8 < count else i for i in range(8)]
+        flags |= 8 if count > 4 else 0
     lfo = [(i if position is None else position) % 4 for i, position in enumerate(control_positions(definition))]
     records, pool = b'', []
     for i, p in enumerate(parameters):
@@ -591,12 +601,13 @@ def encode_desc(definition, record_flag=0, artwork=None):
         records += PARAMETER.pack(p['label'].lower().encode('utf-8')[:LABEL - 1], following[i], enum_steps(p), lfo[i],
                                   flag, first, len(choices) if flag & ENUM else 0)
     require(len(pool) < 0x10000, 'Too many enum choices for DESC')
-    head = DESC_HEAD.size + DESC_TAIL.size
+    head = DESC_HEAD.size + DESC_TAIL.size + (DESC_SHIFT.size if sample_screen else 0)
     body = records + b''.join(pool)
+    shift = DESC_SHIFT.pack(*(list(stock_shift_codes(definition)) + [0] * 4)[:4]) if sample_screen else b''
     display = encode_display(resources['display'], *artwork) if artwork and resources.get('display') else b''
     return DESC_HEAD.pack(record_flag, resources.get('outputPeakQ31', 0) & 0xffffffff, flags, mask, len(parameters),
                           head, PARAMETER.size, len(pool)) + \
-        DESC_TAIL.pack(head + len(body) if display else 0, len(display)) + body + display
+        DESC_TAIL.pack(head + len(body) if display else 0, len(display)) + shift + body + display
 
 
 def frame_bytes(budget):
@@ -1175,7 +1186,8 @@ def pack_machine(m, part, gui=None):
     added by the package)."""
     # Record word 2: 1 for an engine that receives samples (registration.hpp Record.flag).
     sections = [(b'IDNT', encode_idnt(m.native_name)),
-                (b'DESC', encode_desc(m.definition, int(m.kind == 'sample'), artwork=artwork(m) if gui else None)),
+                (b'DESC', encode_desc(m.definition, int(m.kind == 'sample'), artwork=artwork(m) if gui else None,
+                                      sample_screen=bool(gui) and m.kind == 'sample')),
                 (b'REQS', encode_reqs(part['requests'], gui=gui_requests(m) if gui else ())),
                 (b'NEED', encode_strings(needs(m, part))), *([(b'GUIP', encode_part(gui))] if gui else []),
                 (b'AUDP', encode_part(part)),

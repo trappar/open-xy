@@ -250,6 +250,11 @@ const void* const held_vtable[16] = {
 bool held(u32 type) { return type >= kStockTypes && !player_owned(type) && sdk_player_held && sdk_player_held(type); }
 }
 
+u32 opxy::platform::player_held_on(u32 track) {
+    void* object = player_object(track, held_vtable);
+    return object ? held_type(object) : 0;
+}
+
 // An owned type becomes a stock Maestro without the selection flag, which
 // would reset the track's recorded Maestro chord, then takes its own methods.
 void* sdk_player_build(u32 track, u32 type, u32 flag) {

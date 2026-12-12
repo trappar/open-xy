@@ -40,6 +40,8 @@
 #include "barrier.hpp"
 #include "benchmark.hpp"
 #include "players.hpp"
+// players.cpp registers a player's own page; absent (weak) in a base without the players service.
+namespace opxy { namespace platform { int register_player_page(const Record* record, const Screen* screen) __attribute__((weak)); }}
 #include "sample_machines.hpp"
 
 using opxy::u32;
@@ -62,6 +64,8 @@ u32 sdk_screen_activation(u32 page, u32 track) __asm__("sdk_screen_activation");
 void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) __asm__("sdk_loader_engine");
 // players.cpp's compositor substitute (octaves, Shift, frames for every player); absent without the players service.
 u32 sdk_player_substitute(u32 selected) __asm__("sdk_player_substitute") __attribute__((weak));
+// sample_overview.cpp's refresh, for a sample engine's own screen; absent in a base without the sample overview.
+void sdk_sample_overview_update(u32 track) __asm__("sdk_sample_overview_update") __attribute__((weak));
 extern u32 (*sdk_screen_substitute)(u32) __asm__("sdk_screen_substitute");
 u32 sdk_loader_fx_list(void* list, const void* name, u32 id) __asm__("sdk_loader_fx_list");
 // The WAV reader's file calls (profile: service loadable; feasibility, open-xy#36): a sample slot's samples served
@@ -174,6 +178,10 @@ u32 slot_count;
 bool engine_slot(const Slot& s) { return !s.effect && !s.player; }
 // A synth: an engine slot with a page of its own.
 bool synth(const Slot& s) { return engine_slot(s) && !s.sample; }
+// A slot's record page: a sample engine's is always the stock sampler's (2); its line's page, when not 2, names its
+// own screen (own pages, feasibility).
+u32 record_page(const Slot& s) { return s.sample ? 2 : s.page; }
+bool sample_screen_of(u32 k);  // a sample slot whose GUI part draws its own screen (the GUI role's displays)
 // A slot's parameter names on the audio role, from its descriptor at boot, so no stock
 // caller holds a string inside a part that may be released.
 char labels[kSlots][8][16];
@@ -480,9 +488,9 @@ const char kFolder[] = "@FOLDER@";
 const char kLog[] = "@FOLDER@/loader.log";
 const char kAudioLog[] = "@FOLDER@/loader-audio.log";
 const char kIndex[] = "@FOLDER@/machines.txt";
-enum Kind : u32 { kSynthAudio = 1, kSynthGui, kScreens, kProject, kPresets, kHeld };
+enum Kind : u32 { kSynthAudio = 1, kSynthGui, kScreens, kProject, kPresets, kHeld, kPlayerState };
 const char* const kKinds[] = {"", "synth-init audio", "synth-init gui", "screen-init", "project-load", "preset-check",
-                              "player-kept"};
+                              "player-kept", "player-state"};
 // sdk_companion_outcome (project_companion.hpp).
 const char* const kCompanions[5] = {"none", "ignored", "stale", "other", "applied"};
 struct Event { u32 kind, ticks, value, more; };
@@ -555,6 +563,11 @@ void format_events() {
         const Event& e = events[written % kEvents];
         u32 at = put(put(put(put(0, written), " t=", e.ticks), " "), kKinds[e.kind]);
         if (e.kind == kProject) at = put(put(hex(at, " uses=", e.value), " companion="), kCompanions[e.more % 5]);
+        if (e.kind == kPlayerState) {  // player_project.cpp note_state
+            const char* const what[] = {"?", "save", "staged", "restored", "held-kept", "load-refused"};
+            at = put(put(put(put(at, " "), what[(e.value >> 24) % 6]), " track=", e.value >> 16 & 255), " type=", e.value >> 8 & 255);
+            at = hex(put(at, " bytes=", e.value & 255), " first=", e.more);
+        }
         if (e.kind == kPresets) at = put(put(at, " slots=", e.value & 0xffff), " registered=", e.value >> 16);
         if (e.kind == kHeld) at = put(put(at, " slot=", e.value), " type=", e.more);
         emit(at);
@@ -1091,7 +1104,7 @@ u32 place(const Slot& s, File* file, Placed& o) {
     if (s.player) {
         if (audio_role) return 10;
         o.display = place_part(section[kGuip], bytes[kGuip], align_up(cursor, 4), limit, block_bytes[1], block_align[1],
-                               purposes[1], blocks[1], stock_os, 1, o.gui);
+                               purposes[1], blocks[1], stock_os, 2, o.gui);
         if (o.display) return o.display;
         o.at = o.gui.at;
         o.end = o.gui.end;
@@ -1168,6 +1181,7 @@ const Player* players_of[kSlots];
 using opxy::platform::SampleMachine;
 SampleMachine runtime_samples[kRows];
 u32 player_held(u32 type);
+const char* player_held_id(u32 type);
 bool tables_ready;
 void tables_start() {
     if (tables_ready) return;
@@ -1188,6 +1202,7 @@ void tables_start() {
     sdk_players = runtime_players;
     sdk_player_count = players;
     sdk_player_held = player_held;
+    sdk_player_held_id = player_held_id;
     sdk_synth_controls = runtime_controls;
     sdk_lfo_machines = runtime_lfo;
     sdk_companion_machines = runtime_companions;
@@ -1253,6 +1268,15 @@ const char* (*const kNames[kSlots])(u32) = XYMOD_ALL(slot_name);
 bool (*const kFormats[kSlots])(u32, opxy::i32, char*) = XYMOD_ALL(slot_format);
 template <u32 K> const Player* slot_player() { return players_of[K]; }
 const PlayerEntry kPlayerEntries[kSlots] = XYMOD_ALL(slot_player);
+// A loaded player's own page (pages, own-page feasibility): its part's screen and page record (the page number
+// the line's), registered by players.cpp's register_player_page as a built-in player's; the record's page_ready
+// is the slot's trampoline, 1 while that page is in its slot.
+const opxy::platform::Record* player_records[kSlots];
+const opxy::platform::Screen* player_screens[kSlots];
+template <u32 K> int slot_player_page_ready() {
+    return player_records[K] && player_screens[K] ? sdk_screen_ready(player_records[K], player_screens[K]) : 0;
+}
+int (*const kPlayerPageReady[kSlots])() = XYMOD_ALL(slot_player_page_ready);
 // Whether a player slot's type is a player the base or another slot already has (players.cpp player_owned).
 bool player_taken(u32 type) {
     for (u32 i = 0; i < sdk_player_count; ++i) {
@@ -1277,7 +1301,7 @@ void add_rows(u32 k, const Placed& o, bool registered) {
     if (companion_count < kRows) {
         CompanionMachine& m = runtime_companions[companion_count++];
         m.number = engine;
-        m.page = reinterpret_cast<const char*>(static_cast<Address>(s.page));
+        m.page = reinterpret_cast<const char*>(static_cast<Address>(record_page(s)));
         m.effect = s.effect != 0;
         opxy::platform::barrier();
         m.id = s.id;
@@ -1286,7 +1310,7 @@ void add_rows(u32 k, const Placed& o, bool registered) {
         SampleMachine& m = runtime_samples[sdk_sample_machine_count];
         m = SampleMachine();
         m.engine_id = engine;
-        m.page = s.page;
+        m.page = record_page(s);
         m.ready = kRecordReady[k];
         opxy::platform::barrier();
         ++sdk_sample_machine_count;
@@ -1300,8 +1324,8 @@ void add_rows(u32 k, const Placed& o, bool registered) {
         opxy::platform::barrier();
         ++sdk_lfo_machine_count;
     }
-    // No control row for a sample engine: the stock sampler page shows it, as a built-in one without its own screen.
-    if (audio_role || s.sample || sdk_synth_control_count >= kRows) return;
+    // No control row for a sample engine without its own screen: the stock sampler page shows it, as a built-in one.
+    if (audio_role || (s.sample && !sample_screen_of(k)) || sdk_synth_control_count >= kRows) return;
     SynthControls& c = runtime_controls[sdk_synth_control_count];
     c = SynthControls();
     c.id = engine;
@@ -1312,6 +1336,9 @@ void add_rows(u32 k, const Placed& o, bool registered) {
     if (d) {
         c.page = (get32(d + 8) & 8) != 0;
         c.hidden_pages = static_cast<u8>(get32(d + 12));
+        // DESC 1.3: a sample engine's own screen gives these encoders' Shift turns to the stock sampler page.
+        if (s.sample && get32(d + 20) >= 44)
+            for (u32 i = 0; i < 4; ++i) c.stock_shift[i] = d[40 + i];
     }
     for (u32 i = 0; i < opxy::parameter_slots; ++i) {
         const unsigned char* r = parameter(k, i);
@@ -1427,7 +1454,7 @@ void register_slot(u32 k) {
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
-    s.record.page = reinterpret_cast<const char*>(static_cast<Address>(s.page));
+    s.record.page = reinterpret_cast<const char*>(static_cast<Address>(record_page(s)));
     s.record.flag = s.sample;  // a sample engine stays a sampler, silent, when its file did not load
     if (!reason) {
         for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
@@ -1850,6 +1877,7 @@ struct Display {
     u32 activation;
 };
 Display displays[kSlots];
+bool sample_screen_of(u32 k) { return k < slot_count && slots[k].sample && displays[k].record; }
 const DisplayRecord* kept[kSlots];  // each placed GUI part's record (follow_audio)
 opxy::draw::Input display_input;
 
@@ -1982,8 +2010,9 @@ struct PartPage {
         opxy::screen::bind_controls(&o->base);
         display_bind(v, o);
     }
-    // As Drawing<Machine>::animate for a synth (no pad, no sample, no Shift page).
-    static void animate(Display& v, Page* o, const opxy::screen::Controls& controls, opxy::i32 elapsed) {
+    // As Drawing<Machine>::animate for a synth (no pad, no Shift page), or a sample engine's own screen, which reads
+    // its track's sample (opxy_sample_overview) as Drawing<Machine> has it refreshed.
+    static void animate(Display& v, Page* o, const opxy::screen::Controls& controls, opxy::i32 elapsed, bool sample) {
         const u32 activation = sdk_screen_activation(o->base.page, controls.track);
         if (activation && activation != v.activation) {
             display_reset(v);
@@ -2011,6 +2040,7 @@ struct PartPage {
         in.track = controls.track;
         in.note_serial = controls.track < 8 ? opxy::screen::note_serial(controls.track) : 0;
         sdk_display_note_activity(controls.track, &in);
+        if (sample && sdk_sample_overview_update) sdk_sample_overview_update(controls.track);
         opxy::platform::amp_envelope(controls.track, in.amp);
         in.reduced_motion = 0;
         v.render(v.state, &in, v.frame);
@@ -2021,7 +2051,8 @@ struct PartPage {
         opxy::screen::Controls controls;
         if (!opxy::screen::refresh_controls(&o->base, controls)) return;
         const u32 k = static_cast<u32>(o - pages);
-        if (k < slot_count && displays[k].record && o->base.svg && controls.valid) animate(displays[k], o, controls, elapsed);
+        if (k < slot_count && displays[k].record && o->base.svg && controls.valid)
+            animate(displays[k], o, controls, elapsed, slots[k].sample);
         opxy::screen::draw(&o->base);
     }
 };
@@ -2041,6 +2072,15 @@ char* construct_page(char* state, u32 page) {
     Page* o = reinterpret_cast<Page*>(state);
     const u32 k = static_cast<u32>(o - pages);
     return reinterpret_cast<char*>(opxy::screen::construct(o, page, 256, asset_of(k), vtable_of(k)));
+}
+// A sample engine's own screen: a record of its own naming the line's page (the engine's record keeps the stock
+// sampler's, 2), registered as a built-in one's screen_record is (registration.cpp).
+Record sample_screen_records[kSlots];
+int register_sample_screen(u32 k) {
+    Record& r = sample_screen_records[k];
+    r = slots[k].record;
+    r.page = reinterpret_cast<const char*>(static_cast<Address>(slots[k].page));
+    return sdk_register_screen(&r, &screens[k]);
 }
 
 // One slot on the GUI role: read and check its file, keep its descriptor, place its GUI
@@ -2097,12 +2137,14 @@ void gui_slot(u32 k) {
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
-    s.record.page = reinterpret_cast<const char*>(static_cast<Address>(s.page));
+    s.record.page = reinterpret_cast<const char*>(static_cast<Address>(record_page(s)));
     s.record.flag = s.sample ? 1 : reason ? 0 : o.flag;
     screens[k] = {reinterpret_cast<char*>(&pages[k]), sizeof(Page), static_cast<const char*>(vtable_of(k)), asset_of(k),
                   &construct_page};
-    // A send effect shows on stock's FX page (21), a sample engine on its stock sampler's: no page of its own.
-    const int page = s.effect || s.sample ? 1 : sdk_register_screen(&s.record, &screens[k]);
+    // A send effect shows on stock's FX page (21), a sample engine on its stock sampler's, and its own screen, when its
+    // GUI part draws one, on its line's page (a record of its own, as a built-in one's screen_record).
+    int page = s.effect || s.sample ? 1 : sdk_register_screen(&s.record, &screens[k]);
+    if (s.sample && displays[k].record) page = register_sample_screen(k);
     const int result = s.effect ? sdk_register_effect(&s.record) : page == 1 ? sdk_register_engine(&s.record) : -6;
     s.registered = static_cast<u32>(result);
     if (!reason && result < 1) reason = 18;
@@ -2152,11 +2194,22 @@ void gui_player(u32 k) {
         for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
         if (s.engine < 6 || s.engine > 31 || player_taken(s.engine)) reason = 18;
     }
+    opxy::platform::Record* page_record = nullptr;
+    const opxy::platform::Screen* page_screen = nullptr;
     if (!reason) {
-        p = reinterpret_cast<const Player* (*)(u32)>(static_cast<Address>(o.gui.entries[0]))(s.engine);
+        p = reinterpret_cast<const Player* (*)(u32, u32)>(static_cast<Address>(o.gui.entries[0]))(s.engine, s.page);
         if (!p || p->type() != s.engine || !p->vtable) reason = 13;
+        else page_screen = reinterpret_cast<const opxy::platform::Screen* (*)(opxy::platform::Record**)>(
+                               static_cast<Address>(o.gui.entries[1]))(&page_record);
     }
     if (!reason && sdk_player_count >= kRows) reason = 19;
+    int page = 0;  // its own page: 1 placed in its slot, 0 none, negative refused (sdk_register_screen)
+    if (!reason && page_screen && page_record && opxy::platform::register_player_page) {
+        player_records[k] = page_record;
+        player_screens[k] = page_screen;
+        const_cast<Player*>(p)->page_ready = kPlayerPageReady[k];
+        page = opxy::platform::register_player_page(page_record, page_screen);
+    }
     if (!reason) {
         players_of[k] = p;
         runtime_players[sdk_player_count] = kPlayerEntries[k];
@@ -2174,6 +2227,8 @@ void gui_player(u32 k) {
         return;
     }
     at = put(put(put(at, " name="), p->name), " type=", p->type());
+    at = put(put(put(at, " page=", s.page), page < 0 ? " own-page=-" : " own-page=", page < 0 ? static_cast<u32>(-page) : page),
+             " ready=", p->page_ready ? static_cast<u32>(p->page_ready()) : 0u);
     at = put(hex(put_stages(at, prefix_bytes), " at=", o.gui.at), " part=", o.gui.end - o.gui.at);
     emit(put(put(put(at, " imports=", o.gui.imports), " fixups=", o.gui.fixups), " players=", sdk_player_count));
 }
@@ -2181,9 +2236,16 @@ void gui_player(u32 k) {
 // page and record, from what the first one read.
 void gui_reregister(u32 k) {
     Slot& s = slots[k];
-    if (s.player) return;  // the players table keeps it (gui_player)
+    if (s.player) {  // the players table keeps it (gui_player); its own page goes back in its slot
+        if (player_records[k] && player_screens[k] && opxy::platform::register_player_page)
+            opxy::platform::register_player_page(player_records[k], player_screens[k]);
+        return;
+    }
     if (s.effect) sdk_register_effect(&s.record);
-    else if (s.sample || sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
+    else if (s.sample) {
+        if (displays[k].record) register_sample_screen(k);
+        sdk_register_engine(&s.record);
+    } else if (sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
 }
 // Preloading, for the benchmark (stock's diagnostic runs on this role): every enabled slot's
 // audio part, in the index's order, into the room above the GUI's own sections, as the audio
@@ -2550,10 +2612,35 @@ u32 player_held(u32 type) {
         }
     return 0;
 }
+// Its slot's ID, for the project service (players.hpp sdk_player_held_id); null for a type no player line names.
+const char* player_held_id(u32 type) {
+    if (!player_held(type)) return nullptr;
+    for (u32 k = 0; k < slot_count; ++k)
+        if (slots[k].player && slots[k].engine == type) return slots[k].id;
+    return nullptr;
+}
+}
+// Feasibility (own pages and state): player_project.cpp's saved, staged and restored entries, as log events.
+extern "C" void sdk_loader_note_state(u32 what, u32 track, u32 type, u32 count, const unsigned char* bytes)
+    __asm__("sdk_loader_note_state");
+void sdk_loader_note_state(u32 what, u32 track, u32 type, u32 count, const unsigned char* bytes) {
+    u32 first = 0;
+    for (u32 i = 0; i < 4 && i < count; ++i) first |= static_cast<u32>(bytes[i]) << (24 - 8 * i);
+    record(kPlayerState, what << 24 | (track & 255) << 16 | (type & 255) << 8 | (count & 255), first);
 }
 int sdk_loader_owned(u32 page) {
     for (u32 k = 0; k < slot_count; ++k)
-        if (synth(slots[k]) && slots[k].page == page && static_cast<int>(slots[k].registered) >= 1) return ready_of(k) == 1;
+        if ((synth(slots[k]) || sample_screen_of(k)) && slots[k].page == page && static_cast<int>(slots[k].registered) >= 1)
+            return ready_of(k) == 1;
+    return 0;
+}
+// While the stock sampler page is selected (startup.cpp.in sdk_sample_screen): the own screen's page of the selected
+// track's sample engine, when it is a slot's whose GUI part draws one and it is ready; else 0.
+extern "C" u32 sdk_loader_sample_screen(u32 engine) __asm__("sdk_loader_sample_screen");
+u32 sdk_loader_sample_screen(u32 engine) {
+    for (u32 k = 0; k < slot_count; ++k)
+        if (sample_screen_of(k) && slots[k].engine == engine && static_cast<int>(slots[k].registered) >= 1)
+            return ready_of(k) == 1 ? slots[k].page : 0;
     return 0;
 }
 // The preset check (startup.cpp.in sdk_engine_installed): 1 for the name of every enabled

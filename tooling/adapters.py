@@ -1765,9 +1765,6 @@ def generate_player_object(directory, m):
     values.update(player_loop_values(m, values))
     values.update(player_global_values(m, values))
     values.update(player_turns_values(m, values))
-    from . import loadable
-    if loadable.loaded(m):
-        return loaded_player_object(directory, m, values)
     if m.display in ('player', 'drawing'):
         p = m.prefix
         titles = [json.dumps(parameter['label'].lower()) for parameter in m.definition['parameters']]
@@ -1802,33 +1799,61 @@ def generate_player_object(directory, m):
                       PAGE_DECLARATIONS='\n'.join([f'extern const char {p}_page_id[] __asm__("{p}_page_id");',
                                                     f'int {p}_screen_register() __asm__("{p}_screen_register");',
                                                     f'int {p}_screen_ready() __asm__("{p}_screen_ready");']))
+    from . import loadable
+    if loadable.loaded(m):
+        return loaded_player_object(directory, m, values)
     return expand('player_object.cpp.in', values, Path(directory) / f'player_object_{m.prefix}.cpp')
 
 
 def loaded_player_object(directory, m, values):
-    """A player linked apart, as its machine file's GUI part (feasibility, trappar/open-xy#36): the same unit
-    without its own page (the stock Maestro page shows its controls) and with its stock type set at run time:
-    the base supplies no {prefix}_player_id, so its record and its type method read the type that its
-    one entry, {prefix}_player_load(type), stores from the device's index before it answers the record."""
+    """A player linked apart, as its machine file's GUI part (feasibility, trappar/open-xy#36): the same unit, its
+    own page included, with its stock type and page number set at run time: the base supplies neither
+    {prefix}_player_id nor {prefix}_page_id, so its record, its type method and its page's record read the numbers
+    its first entry, {prefix}_player_load(type, page), stores from the device's index before it answers the
+    record. Its second entry, {prefix}_player_screen(&record), answers its page's screen and record, which the
+    runtime registers (players.cpp register_player_page) and checks (the record's page_ready, a slot trampoline):
+    the part imports neither."""
     p = m.prefix
     path = expand('player_object.cpp.in', values, Path(directory) / f'player_object_{p}.cpp')
     source = path.read_text(encoding='utf-8')
-    for old, new in (
-            (f'extern const char {p}_player_id[] __asm__("{p}_player_id");',
-             f'opxy::u32 {p}_player_type __asm__("{p}_player_type");\n'
-             f'const opxy::platform::Player* {p}_player_load(opxy::u32 type) __asm__("{p}_player_load");'),
-            (f'static u32 type(void*) {{ return static_cast<u32>(reinterpret_cast<__UINTPTR_TYPE__>({p}_player_id)); }}',
-             f'static u32 type(void*) {{ return {p}_player_type; }}'),
-            (f'static const opxy::platform::Player player = {{{p}_player_id, ',
-             'static opxy::platform::Player player = {nullptr, ')):
+    replacements = [
+        (f'extern const char {p}_player_id[] __asm__("{p}_player_id");',
+         f'opxy::u32 {p}_player_type __asm__("{p}_player_type");\n'
+         f'const opxy::platform::Player* {p}_player_load(opxy::u32 type, opxy::u32 page) __asm__("{p}_player_load");'),
+        (f'static u32 type(void*) {{ return static_cast<u32>(reinterpret_cast<__UINTPTR_TYPE__>({p}_player_id)); }}',
+         f'static u32 type(void*) {{ return {p}_player_type; }}'),
+        (f'static const opxy::platform::Player player = {{{p}_player_id, ',
+         'static opxy::platform::Player player = {nullptr, ')]
+    page = values['PAGE'] != 'nullptr'
+    if page:
+        replacements += [
+            (f'extern const char {p}_page_id[] __asm__("{p}_page_id");\n'
+             f'int {p}_screen_register() __asm__("{p}_screen_register");\n'
+             f'int {p}_screen_ready() __asm__("{p}_screen_ready");',
+             f'const opxy::platform::Screen* {p}_player_screen(opxy::platform::Record** record) '
+             f'__asm__("{p}_player_screen");'),
+            (f'{p}_player_vtable, {p}_page_id, {p}_screen_ready, ', f'{p}_player_vtable, nullptr, nullptr, '),
+            (f'const opxy::platform::Record page_record = {{nullptr, nullptr, nullptr, nullptr, {p}_page_id, 0}};',
+             'opxy::platform::Record page_record = {nullptr, nullptr, nullptr, nullptr, nullptr, 0};'),
+            (f'int {p}_screen_register() {{ return opxy::platform::register_player_page(&page_record, &page_screen); }}\n'
+             f'int {p}_screen_ready() {{ return sdk_screen_ready(&page_record, &page_screen); }}',
+             f'const opxy::platform::Screen* {p}_player_screen(opxy::platform::Record** record) {{\n'
+             f'    *record = &page_record;\n    return &page_screen;\n}}')]
+    for old, new in replacements:
         require(source.count(old) == 1, 'Loadable player unit: ' + old)
         source = source.replace(old, new)
     source = source.replace(f'{p}_player_id', f'{p}_player_type')  # the rest (globalState's, disqualified) alike
-    source += (f'// The machine file\'s entry (loaded player): the type the index gives it, then its record.\n'
-               f'const opxy::platform::Player* {p}_player_load(opxy::u32 type) {{\n'
+    source += (f'// The machine file\'s first entry (loaded player): the type and page the index gives it, then its record.\n'
+               f'const opxy::platform::Player* {p}_player_load(opxy::u32 type, opxy::u32 page) {{\n'
                f'    {p}_player_type = type;\n'
-               f'    player.type_id = reinterpret_cast<const char*>(static_cast<__UINTPTR_TYPE__>(type));\n'
-               f'    return &player;\n}}\n')
+               f'    player.type_id = reinterpret_cast<const char*>(static_cast<__UINTPTR_TYPE__>(type));\n' +
+               (f'    page_record.page = reinterpret_cast<const char*>(static_cast<__UINTPTR_TYPE__>(page));\n'
+                f'    player.page = page_record.page;\n' if page else '    (void)page;\n') +
+               '    return &player;\n}\n')
+    if not page:  # no page: the second entry answers none
+        source += (f'const opxy::platform::Screen* {p}_player_screen(opxy::platform::Record** record) __asm__("{p}_player_screen");\n'
+                   f'const opxy::platform::Screen* {p}_player_screen(opxy::platform::Record** record) {{\n'
+                   f'    *record = nullptr;\n    return nullptr;\n}}\n')
     path.write_text(source, encoding='utf-8', newline='\n')
     return path
 
