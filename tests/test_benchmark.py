@@ -203,11 +203,13 @@ class Benchmark(unittest.TestCase):
 
     def test_placement_reads_the_compile_report_and_the_gui_log(self):
         from tooling.benchmark import loaded_addresses, placement_lines
-        log = ('preload slots=2\n'
-               'load 0 bloom t=1200 ms=40 at=00a40000 used=81920 bytes=90000 read-us=1 check-us=1 place-us=1 sync-us=1 free=1 largest=1\n'
-               'load 1 macroosc t=1300 ms=9 at=00a54000 used=20480 bytes=30000 read-us=1 check-us=1 place-us=1 sync-us=1 free=1 largest=1\n'
-               'load 1 macroosc t=1400 failed reason=17 need=20480 free=0 largest=0\n'
-               'pinned=00000003\n')
+        log = ('index slots=3 (gui)\n'
+               'gui slot 0 bloom engine=207 page=104 ms=9 name=bloom bytes=1 parameters=4 display=generic reason=no-part '
+               'audio-at=00a40000 audio-bytes=81920 screen=1 registered=1\n'
+               'gui slot 1 macroosc engine=40 page=41 ms=4 name=macroosc bytes=1 parameters=8 display=part reason=ok '
+               'at=8c100000 heap=1 part=1 imports=1 veneers=0 audio-at=00a54000 audio-bytes=20480 screen=1 registered=1\n'
+               'gui slot 2 sift engine=41 page=42 ms=1 failed reason=17 shows=sift: does not fit in memory '
+               'display=generic reason=failed screen=1 registered=1\n')
         self.assertEqual(loaded_addresses(log), {'bloom': ['0x00a40000'], 'macroosc': ['0x00a54000']})
         report = dict(benchmark_placement={
             'fm2op': dict(placement='built in', factory=dict(address='0x00a01000', bytes=40),

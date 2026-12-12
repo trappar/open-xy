@@ -327,13 +327,13 @@ def case_key(case):
 
 
 # A role's log line for a placed part (loadable.cpp.in load): its slot, ID and address.
-LOAD_LINE = re.compile(r'^load \d+ ([a-z][a-z0-9_]*) t=\d+ ms=\d+ at=([0-9a-f]{8}) ', re.M)
+LOAD_LINE = re.compile(r'^gui slot \d+ ([a-z][a-z0-9_]*) engine=.* audio-at=([0-9a-f]{8}) ', re.M)
 
 
 def loaded_addresses(log):
     """{machine ID: [address, ...]} from the GUI role's log (loader.log), where the
-    benchmark runs and a preloading build places every loaded part (gui_preload), each
-    distinct address in the order its parts were placed."""
+    benchmark runs and a preloading build places every loaded audio part (its `gui slot` line's
+    audio-at=), each distinct address in the order its parts were placed."""
     found = {}
     for id, at in LOAD_LINE.findall(log):
         if '0x' + at not in found.setdefault(id, []):

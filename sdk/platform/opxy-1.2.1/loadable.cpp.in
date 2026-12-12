@@ -1654,6 +1654,7 @@ void gui_slot(u32 k) {
     } else {
         at = put(put(at, " display=generic reason="), kDisplayReasons[(reason ? 18 : o.display) & 31]);
     }
+    if (kPreload && !reason) at = put(hex(at, " audio-at=", o.audio.at), " audio-bytes=", o.audio.end - o.audio.at);
     emit(put(put(at, " screen=", static_cast<u32>(page)), result < 0 ? " registered=-" : " registered=",
              result < 0 ? static_cast<u32>(-result) : result));
 }
@@ -1768,10 +1769,9 @@ void note_catalog(u32 k, u32 id, bool admitted) {
 bool presets_noted;
 
 // The benchmark's look at a loaded machine (benchmark.cpp sdk_benchmark_loaded; the
-// diagnostic runs on the GUI role, which places the parts only preloading, gui_preload): 0
-// past the last slot; 1 when slot k registered, loaded and is resident now on this role (its
-// ID, engine number and the slot's factory, which gives the runtime's proxies, written when
-// asked); else 2. Never reads a file.
+// diagnostic runs on the GUI role, which places the audio parts only preloading): 0 past the
+// last slot; 1 when slot k registered and loaded on this role (its ID, engine number and the
+// slot's factory, written when asked); else 2. Never reads a file.
 int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {
     if (k >= slot_count) return 0;
     const Slot& s = slots[k];
@@ -1784,9 +1784,8 @@ int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) 
 }
 
 // Every role's first event fills the searched tables; the audio role's synth initializer
-// (after the built-in engines, never the audio path) registers every enabled file once
-// (placing none) and writes its log; the GUI role's screen initializer registers every
-// enabled file.
+// (after the built-in engines, never the audio path) prepares and registers every enabled
+// file once and writes its log; the GUI role's screen initializer does the same for its own.
 void sdk_loader_event(u32 kind) {
     if (kind == kSynthAudio) audio_role = true;
     tables_start();
