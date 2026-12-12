@@ -712,7 +712,10 @@ def plan(machines, profile=None):
     units = []
     for m in machines:
         if loadable.loaded(m):  # its audio part, then its GUI part (display); the base holds nothing of it
-            steps = ('voice', *('source:' + s for s in m.sources), 'display')
+            require(loadable.draws_part(m) or not track_control(m),
+                    f'{m.id}: a loadable machine with track control needs a display the runtime draws')
+            steps = ('voice', *('source:' + s for s in m.sources), *(('display',) if loadable.draws_part(m) else ()),
+                     *(('control',) if track_control(m) else ()))
         elif m.kind in ('synth', 'drum'):
             steps = ('voice', *('source:' + s for s in m.sources), 'display', 'screen', 'registration',
                      *(('control',) if track_control(m) else ()))
@@ -1634,7 +1637,8 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
             obj.parent.mkdir(parents=True, exist_ok=True)
             if step == 'loadable':  # the run-time loader (tooling/loadable.py generate), compiled as an SDK unit
                 sdk_how[name] = ('cxx', str(loadable.generate(obj.parent, machines, loadable_root, loadable_preload,
-                                                              loadable_disagree, l2_loader.SERVICE in data_services)),
+                                                              loadable_disagree, l2_loader.SERVICE in data_services,
+                                                              services)),
                                  includes(), defines)
             else:
                 sdk_how[name] = (sdk_unit if input_features else plain_sdk_unit)(obj.parent, step)
@@ -1716,7 +1720,7 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
         # Every part is linked at the module's end (and DELTA above it, for its fix-ups): any
         # address would do, since the device places each in its own heap block.
         address = -(-symbols['__extensions_module_end']['value'] // loadable.LINE) * loadable.LINE
-        exports = [symbols[name]['value'] for name in loadable.EXPORT_SYMBOLS]
+        exports = [symbols[name]['value'] for name in loadable.export_symbols(services)]
         index = []
         for m in sorted((m for m in linked if loadable.loaded(m)), key=loadable.loaded):
             objects = [name for name, owner, step in plan([m], profile) if loadable.is_body(owner, step)]

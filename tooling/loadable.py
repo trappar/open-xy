@@ -33,6 +33,13 @@ ABI_MAJOR, ABI_MINOR = EXPORTS['abi']
 EXPORT_NAMES = tuple(EXPORTS['exports'])
 # The base symbol each export binds: its own name, or the runtime's definition of it.
 EXPORT_SYMBOLS = tuple(EXPORTS['defined_by'].get(name, name) for name in EXPORT_NAMES)
+
+
+def export_symbols(services):
+    """The base symbol each export binds in a build linking `services`: kit_absent (answers 0)
+    for one whose service the base does not link."""
+    return tuple('kit_absent' if EXPORTS['services'].get(name, '') not in ('', *services) else symbol
+                 for name, symbol in zip(EXPORT_NAMES, EXPORT_SYMBOLS))
 MAGIC, STANDARD, DEVICE = b'XYMD', 3, b'OPXY'
 KIND_SYNTH = 1
 STOCK_OS = 0x00010201  # the one stock OS a part built here may call (draft 1 implementation choice)
@@ -47,14 +54,22 @@ CRITICAL = 1 << 16
 # Each tag this standard version defines: (major, minor, critical).
 # GUIP is not critical: a runtime that does not read it shows the generic page instead. Nor
 # is L2PL: without it (or without the on-chip loader) the part runs from the heap.
-KNOWN = {b'IDNT': (1, 0, True), b'DESC': (1, 2, True), b'REQS': (1, 0, True), b'AUDP': (1, 0, True),
+KNOWN = {b'IDNT': (1, 0, True), b'DESC': (1, 3, True), b'REQS': (1, 0, True), b'AUDP': (1, 0, True),
          b'NEED': (1, 0, True), b'GUIP': (1, 0, False), b'CONT': (1, 0, False), b'META': (1, 0, False),
          b'SRCD': (1, 0, False), b'SUMS': (1, 0, False), b'L2PL': (1, 0, False)}
 # The runtime's side: the tags it reads and the majors it knows.
 READS = {b'IDNT': 1, b'DESC': 1, b'REQS': 1, b'AUDP': 1, b'NEED': 1, b'GUIP': 1, b'SUMS': 1, b'L2PL': 1}
 STANDARDS = (3, 3)  # the standard versions this runtime loads, oldest to newest
-# Capabilities a file may need (NEED) that this runtime provides.
+# Capabilities a file may need (NEED): what every runtime provides, and a base service a
+# machine's part needs, which a base offers when it links it (generate's `services`). The
+# reference loader (place, checked) stands for a base offering every one.
 CAPABILITIES = ('memory.voices', 'memory.shared')
+SERVICE = 'service.'  # then a base service's name (native.active_services), such as service.control
+
+
+def offered(need, services=None):
+    """Whether a base linking `services` (None: the reference loader, every one) offers a need."""
+    return need in CAPABILITIES or need.startswith(SERVICE) and (services is None or need[len(SERVICE):] in services)
 # Records carry their size (in the section or the part header) so later minors can append fields.
 PART = struct.Struct('<8I')  # image bss align entry-table(=header bytes) entry-count import-count fixup-count fixup-bytes
 FIXUP = struct.Struct('<IBBHI')  # offset kind base index addend
@@ -62,6 +77,16 @@ REQUEST = struct.Struct('<BBHIII')  # role purpose 0 bytes alignment 0
 DESC_HEAD = struct.Struct('<8I')  # record-flag peak flags hide-pages parameters head-bytes parameter-bytes choices
 # DESC 1.2 appends two head words: the display record's offset in DESC and its bytes (0, 0: none).
 DESC_TAIL = struct.Struct('<2I')
+# DESC 1.3 appends four more: the track control record's offset and bytes, then the Shift
+# row record's (0, 0: none).
+DESC_MORE = struct.Struct('<4I')
+# Track control (DESC 1.3): saved bytes, the aux tracks it may take over (a bit per track
+# index), flags (CONTROL_FLAGS), the eight controls' defaults on an aux track (Q15 << 16).
+CONTROL = struct.Struct('<3I8i')
+CONTROL_UNIQUE, CONTROL_SHARED_LFO, CONTROL_INPUT_NOTES = 1, 2, 4
+# A synth's Shift row (DESC 1.3, synth_controls.hpp SynthShift): count, each control's
+# choices and default field, then eight 16-byte titles.
+SHIFT = struct.Struct('<B8B8B3x128s')
 # The display record (DESC 1.2): what the GUI role's run-time renderer needs to draw a GUI
 # part's frames on the machine's own artwork: record bytes, the display budget (paths,
 # points, nodes, texts, palette), flags, the frame's bytes (draw::Frame, from the budget),
@@ -88,6 +113,9 @@ HAS_GUI_PART = 1  # header flag
 REQUEST_SECTIONS = (('.oxl_voices', VOICES), ('.oxl_shared', SHARED))
 ENTRIES = ('factory', 'parameter_name')  # the audio part's entry table (draft 1 implementation choice)
 GUI_ENTRIES = ('display_reset', 'display_render', 'display_validate')  # the GUI part's (display_binding.cpp)
+# Then, for a synth with track control, its callbacks (adapters.generate_control): reset and
+# control, and save and load when it keeps data with projects.
+CONTROL_ENTRIES = ('control_reset', 'control', 'control_save', 'control_load')
 # Why the GUI role drew a loaded machine's generic page instead of its GUI part (the log's
 # `display=generic reason=`); 13-17 are the part's placement refusals (REASONS).
 DISPLAY_REASONS = {0: 'ok', 1: 'no-part', 2: 'no-display', 3: 'budget', 4: 'no-state', 13: 'bad-part',
@@ -169,7 +197,16 @@ def is_body(m, step):
 
 def is_gui_part(m, step):
     """A loadable machine's object that makes its GUI part: its display unit."""
-    return loaded(m) and step == 'display'
+    return loaded(m) and step in ('display', 'control')
+
+
+def draws_part(m):
+    """Whether a loadable machine's page is its own GUI part: a display the runtime's renderer
+    draws. An extended one (definitions.extended_display: affine, quadratic or command paths,
+    a full canvas, ...) gets the generic page, with every control, and the build says so."""
+    from .definitions import extended_display
+    display = m.definition['resources'].get('display')
+    return bool(display) and not extended_display(display)
 
 
 def in_file(m, step):
@@ -187,10 +224,6 @@ def disqualified(m):
     if m.kind != 'synth':
         return 'not a synth'
     definition = m.definition
-    if definition['resources'].get('trackControl'):
-        return 'a track control service (resources.trackControl)'
-    if definition.get('shift'):
-        return 'a Shift row (drums and drum_locks services)'
     if definition.get('hidePages'):
         return 'hidden pages (a page service)'
     if track_stage.track_stage(m) is not None:
@@ -222,6 +255,9 @@ def check_machines(machines):
     for m in chosen:
         reason = disqualified(m)
         require(reason is None, f'{m.id}: cannot be loadable: {reason}')
+        if not draws_part(m) and m.definition['resources'].get('display'):
+            print(f'{m.id}: its display uses extended drawing, which the loader does not draw yet: '
+                  'loaded, it shows the generic page')
 
 
 def gui_objects(directory, units, m):
@@ -268,7 +304,7 @@ def folder_of(root):
     return f'{root}/{FOLDER}'
 
 
-def generate(directory, machines, root, preload=False, disagree=None, l2=False):
+def generate(directory, machines, root, preload=False, disagree=None, l2=False, services=()):
     """loadable.cpp: the runtime (index, slots, loader, export table, the generic page and
     the searched tables). It holds nothing per loadable machine on either role; it is
     sized only by the number of built-in machines, whose table rows it copies
@@ -281,14 +317,18 @@ def generate(directory, machines, root, preload=False, disagree=None, l2=False):
     require(type(preload) is bool and type(l2) is bool, 'Preload and l2 must be booleans')
     require(disagree is None or isinstance(disagree, str) and ID.fullmatch(disagree), 'Invalid machine ID to disagree on')
     folder = folder_of(root)
-    declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_SYMBOLS)]
+    declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(export_symbols(services))
+                    if name != 'kit_absent']
+    bound = ', '.join('reinterpret_cast<const void*>(&kit_absent)' if name == 'kit_absent' else
+                      f'reinterpret_cast<const void*>(&sdk_export_{k})' for k, name in enumerate(export_symbols(services)))
+    offers = [*CAPABILITIES, *(SERVICE + s for s in sorted(services))]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
                   STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1,
                   PRELOAD='true' if preload else 'false', DISAGREE=disagree or '', L2='true' if l2 else 'false',
                   ASSET=GENERIC_ASSET, MESSAGES=', '.join('"' + MESSAGES.get(r, 'did not load') + '"' for r in range(32)),
                   DISPLAY_REASONS=', '.join('"' + DISPLAY_REASONS.get(r, str(r)) + '"' for r in range(32)),
-                  EXPORTS=', '.join(f'reinterpret_cast<const void*>(&sdk_export_{k})' for k in range(len(EXPORT_NAMES))))
+                  EXPORTS=bound, CAPABILITIES=', '.join(f'"{c}"' for c in offers))
     return expand(TEMPLATE, values, Path(directory) / 'loadable.cpp')
 
 
@@ -511,12 +551,42 @@ def encode_desc(definition, record_flag=0, artwork=None):
         records += PARAMETER.pack(p['label'].lower().encode('utf-8')[:LABEL - 1], following[i], enum_steps(p), lfo[i],
                                   flag, first, len(choices) if flag & ENUM else 0)
     require(len(pool) < 0x10000, 'Too many enum choices for DESC')
-    head = DESC_HEAD.size + DESC_TAIL.size
+    head = DESC_HEAD.size + DESC_TAIL.size + DESC_MORE.size
     body = records + b''.join(pool)
     display = encode_display(resources['display'], *artwork) if artwork and resources.get('display') else b''
+    control, shift = encode_control(definition), encode_shift(definition)
+    at = head + len(body) + len(display)
     return DESC_HEAD.pack(record_flag, resources.get('outputPeakQ31', 0) & 0xffffffff, flags, mask, len(parameters),
                           head, PARAMETER.size, len(pool)) + \
-        DESC_TAIL.pack(head + len(body) if display else 0, len(display)) + body + display
+        DESC_TAIL.pack(head + len(body) if display else 0, len(display)) + \
+        DESC_MORE.pack(at if control else 0, len(control), at + len(control) if shift else 0, len(shift)) + \
+        body + display + control + shift
+
+
+def encode_control(definition):
+    """The track control record (CONTROL), or nothing (adapters.track_control_row's fields)."""
+    from .adapters import catalog_defaults
+    control = definition['resources'].get('trackControl')
+    if not control:
+        return b''
+    flags = (CONTROL_UNIQUE if control.get('unique') else 0) | (CONTROL_SHARED_LFO if control.get('sharedLfo') else 0) | \
+        (CONTROL_INPUT_NOTES if control.get('inputNotes') else 0)
+    aux = sum(1 << (t - 1) for t in control.get('aux', ()))
+    return CONTROL.pack(control.get('savedBytes', 0), aux, flags, *(d << 16 for d in catalog_defaults(definition)))
+
+
+def encode_shift(definition):
+    """The Shift row record (SHIFT), or nothing (adapters.synth_control_row's SynthShift)."""
+    from .adapters import shift_row_tables
+    from .definitions import synth_shift
+    shift = synth_shift(definition)
+    if not shift:
+        return b''
+    tables = shift_row_tables(definition)
+    titles = b''.join(('' if p.get('absent') else p['label'].lower()).encode('utf-8')[:LABEL - 1].ljust(LABEL, b'\0')
+                      for p in shift).ljust(8 * LABEL, b'\0')
+    return SHIFT.pack(tables['count'], *map(int, tables['choices'].split(', ')),
+                      *map(int, tables['defaults'].split(', ')), titles)
 
 
 def frame_bytes(budget):
@@ -573,7 +643,19 @@ def decode_desc(data):
         parameters.append(dict(label=label.rstrip(b'\0').decode('utf-8'), next=following, steps=steps, lfo=lfo,
                                flags=pflags, choices=pool[first:first + n]))
     return dict(record_flag=flag, peak=peak, flags=flags, hide_pages=mask, parameters=parameters,
-                display=display_of(data)[0])
+                display=display_of(data)[0], control=desc_record(data, 0, CONTROL), shift=desc_record(data, 1, SHIFT))
+
+
+def desc_record(data, which, record):
+    """DESC 1.3's track control (0) or Shift row (1) record, unpacked, or None, with the checks
+    the GUI role makes (loadable.cpp.in desc_record)."""
+    head = DESC_HEAD.unpack_from(data)[5]
+    if head < DESC_HEAD.size + DESC_TAIL.size + DESC_MORE.size:
+        return None
+    at, size = struct.unpack_from('<2I', data, DESC_HEAD.size + DESC_TAIL.size + 8 * which)
+    if not at or size < record.size or at % 4 or at < head or at > len(data) or size > len(data) - at:
+        return None
+    return record.unpack_from(data, at)
 
 
 def encode_reqs(requests, role=ROLE_AUDIO, gui=()):
@@ -606,9 +688,24 @@ def encode_meta(pairs):
 
 
 def needs(m, part):
-    """The capabilities a machine's file needs (NEED)."""
+    """The capabilities a machine's file needs (NEED): request memory, and the base services
+    it uses (native.service_users: track control, aux tracks, the Shift row's drums and locks)."""
+    from .native import active_services, config, service_users
     purposes = {p for p, _n, _a in part['requests']}
-    return [name for name, purpose in (('memory.voices', VOICES), ('memory.shared', SHARED)) if purpose in purposes]
+    memory = [name for name, purpose in (('memory.voices', VOICES), ('memory.shared', SHARED)) if purpose in purposes]
+    services = active_services(config(), service_users([m]))
+    return memory + [SERVICE + s for s in sorted(services)]
+
+
+def gui_entries(m):
+    """The GUI part's entry symbols, in table order."""
+    control = track_control_of(m)
+    return [f'_{m.prefix}_{e}' for e in GUI_ENTRIES] + \
+        [f'{m.prefix}_{e}' for e in CONTROL_ENTRIES[:(4 if control.get('savedBytes') else 2) if control else 0]]
+
+
+def track_control_of(m):
+    return m.definition['resources'].get('trackControl') or {}
 
 
 def encode_part(part):
@@ -787,7 +884,7 @@ def checked(data, at, end, line_id, crc_checked=True, copy_room=True):
             length = struct.unpack_from('<H', need, at_)[0] if at_ + 2 <= len(need) else 1 << 16
             if at_ + 2 + length > len(need):
                 raise Refused(12)
-            if need[at_ + 2:at_ + 2 + length].decode('latin-1') not in CAPABILITIES:
+            if not offered(need[at_ + 2:at_ + 2 + length].decode('latin-1')):
                 raise Refused(21)
             at_ += 2 + length
     idnt, desc, reqs, _audp = (found[tag] for tag in REQUIRED)
@@ -1077,7 +1174,7 @@ def link_body(directory, tools, execute, m, objects, address, room, exports, gui
                      directory / 'module.elf', address, room, exports, [f'{m.prefix}_{e}' for e in ENTRIES])
     gui = link_part(directory, tools, execute, f'{m.id}.gui', [directory / o for o in gui_objects],
                     directory / 'module.elf', address, gui_room, exports,
-                    [f'_{m.prefix}_{e}' for e in GUI_ENTRIES]) if gui_objects else None
+                    gui_entries(m)) if gui_objects else None
     blob, l2_report = l2(f'{m.id}.loadable.{address:x}', address) if l2 else (None, None)
     data = pack_machine(m, part, gui, encode_l2pl(blob, address, len(part['image'])) if blob else None)
     placed = place(data, address, address + room + len(data) + 2 * LINE, exports, m.id)

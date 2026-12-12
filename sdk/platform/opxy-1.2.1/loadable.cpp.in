@@ -26,6 +26,7 @@
 #include "screen.hpp"
 #include "lfo.hpp"
 #include "synth_controls.hpp"
+#include "track_control.hpp"
 #include "machine_record.hpp"
 #include "project_companion.hpp"
 #include "stock.hpp"
@@ -58,6 +59,7 @@ void sdk_loader_tick() __asm__("sdk_loader_tick");
 u32 sdk_l2_add(const opxy::platform::l2_loader::Blob* blob) __asm__("sdk_l2_add");
 u32 sdk_l2_where(u32 number, u32 cls) __asm__("sdk_l2_where");
 @DECLARATIONS@
+int kit_absent() __asm__("kit_absent");  // startup's 0: an export whose service this base does not link
 unsigned long long sdk_muldi3(unsigned long long a, unsigned long long b) __asm__("sdk_muldi3");
 }
 
@@ -177,7 +179,7 @@ const u32 kExportCount = sizeof kExports / sizeof kExports[0];
 const u32 kSlots = @SLOTS@, kIndexBytes = @INDEX_BYTES@, kSeen = 512, kLine = 32, kMaxFixups = 16384;
 
 // A placed part: where it is, its entries (addresses), its blocks' addresses and purposes.
-struct Part { u32 at, end, image, imports, fixups, veneers, entries[4], block_at[4], purposes[4], blocks; };
+struct Part { u32 at, end, image, imports, fixups, veneers, entries[8], block_at[4], purposes[4], blocks; };
 // One generic slot: the same for any machine.
 const u32 kTaken = 5;  // heap blocks a slot may hold (GUI role: descriptor, GUI part, renderer, audio part, L2 blob)
 struct Slot {
@@ -550,7 +552,7 @@ bool parse_lines(unsigned char* p, char (*seen)[16], File* file) {
 const char* const kTags[] = {"IDNT", "DESC", "REQS", "AUDP", "NEED", "GUIP", "SUMS", "L2PL"};
 const u32 kTagMajors[] = {1, 1, 1, 1, 1, 1, 1, 1};
 const u32 kTagCount = 8, kAudp = 3, kNeed = 4, kGuip = 5, kSums = 6, kL2pl = 7;
-const char* const kCapabilities[] = {"memory.voices", "memory.shared"};
+const char* const kCapabilities[] = {@CAPABILITIES@};
 const u32 kStandardMin = 3, kStandardMax = 3, kCritical = 1u << 16;
 const u32 kDisplayState = 3;  // request purpose
 // The DESC 1.2 display record (loadable.py DISPLAY): the budget, flags, frame bytes, artwork.
@@ -703,7 +705,7 @@ u32 place_part(const unsigned char* part, u32 part_bytes, Slot& s, const u32* bl
     o.fixups = h.fixups;
     o.veneers = (veneer - (start + veneers)) / kVeneer;
     o.blocks = blocks;
-    for (u32 k = 0; k < 4; ++k) o.entries[k] = k < h.entries ? start + get32(part + h.entry_table + 4 * k) : 0;
+    for (u32 k = 0; k < 8; ++k) o.entries[k] = k < h.entries ? start + get32(part + h.entry_table + 4 * k) : 0;
     return 0;
 }
 
@@ -966,9 +968,12 @@ u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o) {
 using opxy::platform::SynthControls;
 using opxy::platform::LfoMachine;
 using opxy::platform::CompanionMachine;
+using opxy::platform::ControlMachine;
+using opxy::platform::SynthShift;
 const u32 kRows = @BUILT_ROWS@ + kSlots;
 SynthControls runtime_controls[kRows];
 LfoMachine runtime_lfo[kRows];
+ControlMachine runtime_control[kRows];  // GUI only: the track control table (track_control.hpp)
 CompanionMachine runtime_companions[kRows + 1];  // ends with an empty row, as companions list machines
 u32 companion_count;
 bool tables_ready;
@@ -981,14 +986,35 @@ void tables_start() {
     for (u32 i = 0; i < sdk_lfo_machine_count && lfo < kRows; ++i) runtime_lfo[lfo++] = sdk_lfo_machines[i];
     for (const CompanionMachine* m = sdk_companion_machines; m->id && companion_count < kRows; ++m)
         runtime_companions[companion_count++] = *m;
+    u32 control = 0;
+    for (u32 i = 0; i < sdk_control_machine_count && control < kRows; ++i) runtime_control[control++] = sdk_control_machines[i];
     opxy::platform::barrier();
     sdk_synth_controls = runtime_controls;
     sdk_lfo_machines = runtime_lfo;
     sdk_companion_machines = runtime_companions;
+    sdk_control_machines = runtime_control;
     opxy::platform::barrier();
     sdk_synth_control_count = controls;
     sdk_lfo_machine_count = lfo;
+    sdk_control_machine_count = control;
 }
+
+// DESC 1.3's records (tooling/loadable.py DESC_MORE): the track control record (0) or the
+// Shift row record (1) in a descriptor of `bytes`, or null.
+const u32 kControlBytes = 44, kShiftBytes = 148;
+const unsigned char* desc_record(const unsigned char* d, u32 bytes, u32 which, u32 size) {
+    const u32 head = get32(d + 20), at = head >= 56 ? get32(d + 40 + 8 * which) : 0, n = head >= 56 ? get32(d + 44 + 8 * which) : 0;
+    return at && n >= size && at % 4 == 0 && at >= head && at <= bytes && n <= bytes - at ? d + at : nullptr;
+}
+// Per slot: its Shift row and titles (SynthShift), and its track control callbacks (the GUI part's entries 3..6).
+SynthShift shift_rows[kSlots];
+char shift_titles[kSlots][8][16];
+const char* shift_title_of[kSlots][8];
+u32 desc_bytes[kSlots];
+typedef void (*ControlReset)(u32);
+typedef void (*ControlRun)(u32, const opxy::control::Input*, opxy::control::Overlay*);
+typedef u32 (*ControlSave)(unsigned char*);
+typedef void (*ControlLoad)(const unsigned char*, u32);
 
 // The GUI role's view of a slot: its descriptor (in this role's area) and its page.
 struct Page {
@@ -1041,11 +1067,42 @@ int (*const kRecordReady[kSlots])() = XYMOD_ALL(slot_record_ready);
 const char* (*const kNames[kSlots])(u32) = XYMOD_ALL(slot_name);
 bool (*const kFormats[kSlots])(u32, opxy::i32, char*) = XYMOD_ALL(slot_format);
 
+// A slot with track control, on the GUI role, once its GUI part is placed: its row in the track
+// control table, as adapters.track_control_row writes a built-in one's. Without its part it
+// does not control (its page says why).
+void add_control(u32 k, const Placed& o) {
+    const unsigned char* d = descs[k];
+    const unsigned char* r = d ? desc_record(d, desc_bytes[k], 0, kControlBytes) : nullptr;
+    if (!r || o.display || !o.gui.entries[4] || sdk_control_machine_count >= kRows) return;
+    const Slot& s = slots[k];
+    const u32 saved = get32(r), flags = get32(r + 8);
+    if (saved && (!o.gui.entries[5] || !o.gui.entries[6] || saved > 8192)) return;
+    ControlMachine& m = runtime_control[sdk_control_machine_count];
+    m = ControlMachine();
+    m.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
+    m.ready = kReady[k];
+    m.reset = reinterpret_cast<ControlReset>(static_cast<Address>(o.gui.entries[3]));
+    m.control = reinterpret_cast<ControlRun>(static_cast<Address>(o.gui.entries[4]));
+    m.name = s.id;
+    m.saved_bytes = saved;
+    m.save = saved ? reinterpret_cast<ControlSave>(static_cast<Address>(o.gui.entries[5])) : nullptr;
+    m.load = saved ? reinterpret_cast<ControlLoad>(static_cast<Address>(o.gui.entries[6])) : nullptr;
+    m.unique = (flags & 1) != 0;
+    m.aux = get32(r + 4);
+    m.page = reinterpret_cast<const char*>(static_cast<Address>(s.page));
+    for (u32 i = 0; i < 8; ++i) m.defaults[i] = static_cast<opxy::i32>(get32(r + 12 + 4 * i));
+    m.shared_lfo = (flags & 2) != 0;
+    m.input_notes = (flags & 4) != 0;
+    opxy::platform::barrier();
+    ++sdk_control_machine_count;
+}
+
 // A registered slot's rows. A slot that did not load keeps its companion row (its numbers)
 // and, on the GUI, its control row (its page explains why).
 void add_rows(u32 k, const Placed& o, bool registered) {
     if (!registered) return;
     const Slot& s = slots[k];
+    if (!audio_role) add_control(k, o);
     const char* engine = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
     if (companion_count < kRows) {
         CompanionMachine& m = runtime_companions[companion_count++];
@@ -1074,6 +1131,19 @@ void add_rows(u32 k, const Placed& o, bool registered) {
     if (d) {
         c.page = (get32(d + 8) & 8) != 0;
         c.hidden_pages = static_cast<u8>(get32(d + 12));
+        if (const unsigned char* r = desc_record(d, desc_bytes[k], 1, kShiftBytes)) {  // a Shift row (SDK 1.13)
+            SynthShift& row = shift_rows[k];
+            row.count = r[0] <= 8 ? r[0] : 8;
+            for (u32 i = 0; i < 8; ++i) {
+                row.choices[i] = r[1 + i];
+                row.defaults[i] = r[9 + i];
+                for (u32 j = 0; j < 15; ++j) shift_titles[k][i][j] = static_cast<char>(r[20 + 16 * i + j]);
+                shift_titles[k][i][15] = 0;
+                shift_title_of[k][i] = shift_titles[k][i];
+            }
+            row.titles = shift_title_of[k];
+            c.synth_shift = &row;
+        }
     }
     for (u32 i = 0; i < opxy::parameter_slots; ++i) {
         const unsigned char* r = parameter(k, i);
@@ -1636,6 +1706,7 @@ void gui_slot(u32 k) {
     if (!reason) {
         for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
         descs[k] = at_address(o.at);
+        desc_bytes[k] = o.end - o.at;
         s.audio = o.audio;  // placed only preloading, for the benchmark
         if (!o.display) {  // the part page once both roles agree (follow_audio); the generic page until then
             Display& v = displays[k];

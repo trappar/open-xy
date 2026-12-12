@@ -214,7 +214,7 @@ class GuiPart(unittest.TestCase):
         self.assertEqual(fields['flags'], L.HAS_GUI_PART)
         sections = {t: (d, w) for t, d, w in fields['sections']}
         self.assertEqual(sections[b'GUIP'], (L.encode_part(gui_part()), 0x100))  # 1.0, not critical
-        self.assertEqual(sections[b'DESC'][1], L.CRITICAL | 0x102)  # DESC 1.2: the display record
+        self.assertEqual(sections[b'DESC'][1], L.CRITICAL | 0x103)  # DESC 1.3: the track control and Shift row records
         display = L.decode_desc(sections[b'DESC'][0])['display']
         self.assertEqual({k: display[k] for k in L.DISPLAY_LIMITS}, {k: DISPLAY[k] for k in L.DISPLAY_LIMITS})
         self.assertEqual((display['stem'], display['asset'], display['frame_bytes']), ('sift', 'sift.svg', 20 + 56 + 36 + 32))
@@ -298,7 +298,7 @@ class GuiPart(unittest.TestCase):
         # The old reader's DESC checks (1.1, a 32-byte head) still pass on a 1.2 descriptor.
         desc = dict((t, d) for t, d, _w in L.unpack(data)['sections'])[b'DESC']
         self.assertTrue(L.desc_valid(desc))
-        self.assertEqual(L.DESC_HEAD.unpack_from(desc)[5], 40)
+        self.assertEqual(L.DESC_HEAD.unpack_from(desc)[5], 56)
 
 
 class Index(unittest.TestCase):
@@ -526,12 +526,39 @@ class Glue(unittest.TestCase):
         self.assertEqual(d['parameters'][4]['choices'], ['Saw', 'Square', 'Noise'])
         self.assertTrue(L.desc_valid(L.encode_desc(definition)))
         bad = bytearray(L.encode_desc(definition))
-        struct.pack_into('<H', bad, L.DESC_HEAD.size + L.DESC_TAIL.size + 4 * L.PARAMETER.size + 22, 0)  # an enum with no choices
+        struct.pack_into('<H', bad, L.DESC_HEAD.size + L.DESC_TAIL.size + L.DESC_MORE.size + 4 * L.PARAMETER.size + 22,
+                         0)  # an enum with no choices
         self.assertFalse(L.desc_valid(bytes(bad)))
+
+    def test_track_control_and_shift_row_records(self):
+        control = {'stateBytes': 4, 'stateAlignment': 4, 'unique': True, 'aux': [12], 'savedBytes': 572, 'sharedLfo': True}
+        definition = {'parameters': [{'label': 'Rate', 'default': 0.5, 'mapping': {'kind': 'linear'}}],
+                      'resources': {'outputPeakQ31': 5, 'voiceBytes': 4, 'trackControl': control},
+                      'shift': [{'id': 'oct', 'label': 'Octave', 'default': 0.375,
+                                 'mapping': {'kind': 'enum', 'labels': ['16ft', '8ft', '4ft', '2ft']}}]}
+        desc = L.decode_desc(L.encode_desc(definition))
+        saved, aux, flags, *defaults = desc['control']
+        self.assertEqual((saved, aux, flags), (572, 1 << 11, L.CONTROL_UNIQUE | L.CONTROL_SHARED_LFO))
+        self.assertEqual(defaults, [16384 << 16] + [0] * 7)
+        count, *rest = desc['shift']
+        self.assertEqual((count, rest[:8]), (1, [4, 1, 1, 1, 1, 1, 1, 1]))
+        self.assertEqual(rest[16][:16].rstrip(b'\0'), b'octave')
+        plain = L.decode_desc(L.encode_desc(machine().definition))
+        self.assertEqual((plain['control'], plain['shift']), (None, None))
+
+    def test_service_needs_and_exports(self):
+        conductor = machine(resources={'outputPeakQ31': 5, 'voiceBytes': 4,
+                                       'trackControl': {'stateBytes': 4, 'stateAlignment': 4, 'unique': True, 'aux': [12]}})
+        self.assertIn('service.control', L.needs(conductor, dict(requests=[])))
+        self.assertEqual(L.gui_entries(conductor)[3:], ['sift_control_reset', 'sift_control'])
+        bare = L.export_symbols(())
+        self.assertEqual(bare[L.EXPORT_NAMES.index('_sdk_control_display')], 'kit_absent')
+        self.assertEqual(L.export_symbols({'control'})[L.EXPORT_NAMES.index('_sdk_control_display')], '_sdk_control_display')
 
     def test_qualification(self):
         self.assertIsNone(L.disqualified(machine(resources={'sharedBytes': 131332})))
-        self.assertIsNotNone(L.disqualified(machine(resources={'trackControl': True})))
+        self.assertIsNone(L.disqualified(machine(resources={'trackControl': True})))  # the GUI part runs it
+        self.assertIsNotNone(L.disqualified(machine(resources={'trackStage': True})))
 
 
 BODY = r"""

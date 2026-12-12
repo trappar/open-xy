@@ -2,10 +2,14 @@
 
 Steps 1-3 of the [standard](loadable-standard.md). `sdk.py build --loadable <id>`
 (repeatable) links a synth's audio side apart from the firmware, as a machine file
-(standard version 3) `<id>.xymod`, and writes the index that numbers it. A synth with a
-track control, a Shift row, hidden pages, a track stage, its own audio on screen, the device
-identity or voices in the stock heap is refused (`tooling/loadable.py` `disqualified`);
-shared state is a request block. Every enabled file loads into stock's heap at start and
+(standard version 3) `<id>.xymod`, and writes the index that numbers it. Every catalog
+synth packs. A synth with hidden pages, a track stage, its own audio on screen, the device
+identity or voices in the stock heap is refused (`tooling/loadable.py` `disqualified`; no
+catalog synth has one); shared state is a request block. Track control and a Shift row
+need their base service: the file names it in `NEED` (`service.<name>`), and a base that
+does not link it refuses the file (21, `needs=`). A display with extended drawing
+(`definitions.extended_display`: additive's and gem's) gets the generic page for now, and the
+build says so. Every enabled file loads into stock's heap at start and
 stays ([loading](#loading-at-start)); with the `l2_loader` capability its hot code is copied
 to L2 as a built-in synth's is ([L2](#l2)).
 
@@ -200,10 +204,21 @@ their numbers held and take a slot as well. `tooling/loadable.py` `parse_index` 
 ## The file
 
 Standard version 3 as [the standard](loadable-standard.md#2-the-file) describes, magic
-`XYMD`, ABI 1.0. Written: `IDNT`, `DESC` 1.2 (below), `REQS` (audio: voice array, shared state when present; GUI:
-the display state), `NEED` (`memory.voices`, `memory.shared`), `AUDP` (entries `factory`,
+`XYMD`, ABI 1.1. Written: `IDNT`, `DESC` 1.3 (below), `REQS` (audio: voice array, shared state when present; GUI:
+the GUI part's own blocks, then the display state; at most 4 a role), `NEED` (`memory.voices`, `memory.shared`,
+`service.<name>` per base service the machine uses), `AUDP` (entries `factory`,
 `parameter_name`), `L2PL` 1.0, not critical (below), `GUIP` 1.0, not critical (the display unit `display_binding.cpp`; entries
-`display_reset`, `display_render`, `display_validate`; header flag bit 0), `META`, `CONT`.
+`display_reset`, `display_render`, `display_validate`; with track control its `control_binding.cpp` and entries
+`control_reset`, `control`, then `control_save`, `control_load` when it keeps data with projects; header flag bit 0),
+`META`, `CONT`. The GUI part also takes the machine's own objects its display or control draws on, until none is
+needed (`gui_objects`): weave's display runs its engine, butterfly's reads tables in its voice unit. The GUI role
+then has its own copy, as it has of a built-in machine.
+
+ABI 1.1 adds three exports: `___muldi3`, which the runtime defines itself (`sdk_muldi3`; `defined_by` in
+`sdk/abi/exports.json`), since only the Windows compiler pin carries libgcc; `_sdk_control_display` (track
+control's words to the display); and `_opxy_synth_shift` (a Shift row's values to the display). An export whose
+service a base does not link (`services` in `exports.json`) is bound to `kit_absent` (0); a file using it needs
+the service, so that base refuses it before it runs.
 `loadable.without_gui` writes the same file without `GUIP` (for a test, or what an older
 runtime sees). The part is linked twice, 0x12340 apart, keeping relocations (`ld -q`); every
 relocation in the image becomes a fix-up by base, and any other changed byte refuses the
@@ -232,6 +247,16 @@ bytes (0, 0 without a GUI part). The display record (`DISPLAY`, 96 bytes): its b
 `points`, `nodes`, `texts`, `palette`, flags (1: pad sends as percent), the frame's bytes, the
 artwork ID stem and the artwork file, 32 bytes each, NUL-terminated. Only the GUI role reads
 it (`display_of`); a bad record means the generic page, never a refused file.
+
+`DESC` 1.3 adds four head words (head bytes 56): the track control record's offset and bytes,
+then the Shift row record's (0, 0: none). Track control (`CONTROL`, 44 bytes): saved bytes, the
+aux tracks it may take over (a bit per track index), flags (1 unique, 2 shared LFO, 4 input
+notes), the eight controls' defaults on an aux track. The GUI role adds the slot's row to the
+track control table from it and the part's control entries (`add_control`), as
+`adapters.track_control_row` writes a built-in one's; without the GUI part it does not control.
+Shift row (`SHIFT`, 148 bytes): count, each control's choices and default field, then eight
+16-byte titles; the GUI role points the slot's synth control row at it (`SynthShift`). Only
+the GUI role reads them (`desc_record`).
 
 Loader reasons: 1 no file, 2 bad header, 3 bad length, 4 CRC mismatch, 5 standard
 version, 6 ABI major, 7 ABI minor newer, 8 other device, 9 other stock OS, 10 kind,
