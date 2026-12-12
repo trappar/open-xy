@@ -43,7 +43,8 @@ static loaded::Machine* host_machine() {
         const loaded::Shape shape = {sizeof(probe::Voice), alignof(probe::Voice), probe_voice_layout[0], @CAPACITY@, 0,
                                      probe_voice_layout[1]};
         if (!loaded::valid(shape) || loaded::block_bytes(shape) > sizeof block) std::abort();
-        machine = loaded::build(block, shape, reinterpret_cast<const loaded::Audio*>(probe_audio), false, nullptr, nullptr,
+        static loaded::Methods row = OPXY_LOADED_ROW(nullptr);
+        machine = loaded::build(block, row, shape, reinterpret_cast<const loaded::Audio*>(probe_audio), false, nullptr,
                                 nullptr, host_increments);
     }
     return machine;

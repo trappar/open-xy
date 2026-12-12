@@ -10,7 +10,10 @@
 //
 // One block per synth holds its Machine, then its voices (DESC's voice record: bytes,
 // alignment, the zeroed prefix, the capacity), then its shared state. A handle's method
-// table is the Machine's first member, so a method finds its machine from the handle.
+// table is the slot's Methods row, a fixed place in the base (loadable.cpp.in sdk_loaded_vtables)
+// whose word 11 names the Machine, so a method finds its machine from the handle. Every
+// row's methods are the same functions, so the on-chip loader serves them as one blob
+// (tooling/l2_hot.py POOL_VTABLES): it re-points each row's render word, never written here.
 #pragma once
 #include "voice_pool.hpp"
 #include "synth_shift.hpp"
@@ -68,12 +71,16 @@ struct Voices {
     }
 };
 
+// A slot's method table: stock's 11 words, then the Machine (word 11); 16 words, so row k's
+// render word sits at 64 k + 8.
+const u32 kRowWords = 16, kRowMachine = 11;
+typedef const void* Methods[kRowWords];
 struct Machine {
-    const void* vtable[11];   // first: stock reads a handle's first word as its method table
+    const void* const* vtable;   // its Methods row
     pool::Pool<Voices> pool;
 };
 inline Machine& machine_of(void* self) {
-    return *reinterpret_cast<Machine*>(const_cast<void**>(static_cast<pool::Handle*>(self)->vtable));
+    return *static_cast<Machine*>(const_cast<void*>(static_cast<pool::Handle*>(self)->vtable[kRowMachine]));
 }
 inline pool::Handle* handle_of(void* self) { return static_cast<pool::Handle*>(self); }
 inline int destroy(void* self) {
@@ -118,11 +125,25 @@ inline bool valid(const Shape& s) {
            s.shared_bytes < (1u << 24);
 }
 
+// A row as the base initializes it, before build: the methods every loaded synth shares and
+// stock's default method (a static initializer, so the on-chip loader's plan reads its words).
+#define OPXY_LOADED_ROW(default_method)                                                                         \
+    {reinterpret_cast<const void*>(&opxy::platform::loaded::destroy),                                            \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::destroy),                                            \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::render),                                             \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::noop),                                               \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::start),                                              \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::noop),                                               \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::zero),                                               \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::noop),                                               \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::zero),                                               \
+     reinterpret_cast<const void*>(&opxy::platform::loaded::zero), (default_method), nullptr, nullptr, nullptr,   \
+     nullptr, nullptr}
 // Builds a machine in a block of block_bytes(shape) at `at`, aligned to block_align(shape):
-// all of it zeroed (storage begins zeroed), each voice's place, the method table. `shift`:
+// all of it zeroed (storage begins zeroed), each voice's place; then the row's words for it. `shift`:
 // the Shift row's choices and defaults (SynthShift), or null without a row.
-inline Machine* build(void* at, const Shape& shape, const Audio* audio, bool two, const u8* choices,
-                      const u8* defaults, const void* default_method, const u32* increments) {
+inline Machine* build(void* at, Methods& row, const Shape& shape, const Audio* audio, bool two, const u8* choices,
+                      const u8* defaults, const u32* increments) {
     pool::zero_bytes(at, block_bytes(shape));
     unsigned char* const block = static_cast<unsigned char*>(at);
     Machine* const m = reinterpret_cast<Machine*>(block);
@@ -142,14 +163,11 @@ inline Machine* build(void* at, const Shape& shape, const Audio* audio, bool two
         v.row.tops[i] = static_cast<u8>(synth_shift::top(n));
         v.row.buckets[i] = n >= 2 ? 0x7fffffffu / n : 0;
     }
-    const void* const table[11] = {
-        reinterpret_cast<const void*>(&destroy), reinterpret_cast<const void*>(&destroy),
-        reinterpret_cast<const void*>(&render), reinterpret_cast<const void*>(&noop),
-        reinterpret_cast<const void*>(&start), reinterpret_cast<const void*>(&noop),
-        reinterpret_cast<const void*>(&zero), audio->release ? reinterpret_cast<const void*>(&release) : reinterpret_cast<const void*>(&noop),
-        two ? reinterpret_cast<const void*>(&stereo) : reinterpret_cast<const void*>(&zero), reinterpret_cast<const void*>(&zero),
-        default_method};
-    for (u32 i = 0; i < 11; ++i) m->vtable[i] = table[i];
+    // The row's machine-specific words; the others are the row's from its initializer (OPXY_LOADED_ROW).
+    row[7] = audio->release ? reinterpret_cast<const void*>(&release) : reinterpret_cast<const void*>(&noop);
+    row[8] = two ? reinterpret_cast<const void*>(&stereo) : reinterpret_cast<const void*>(&zero);
+    row[kRowMachine] = m;
+    m->vtable = row;
     return m;
 }
 }}}

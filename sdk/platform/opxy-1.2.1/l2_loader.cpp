@@ -126,6 +126,9 @@ extern const unsigned char stock_voice_wrappers[] __asm__("stock_voice_wrappers"
 const u32 kVoiceCount = 27, kTaken = 0x50, kVoiceEngine = 0x114, kVoiceEffect = 0x48;
 const u32 kEngines = 0x11b01d48, kRequested = 0x84042700, kCurrent = 0x8404cb38, kTracks = 16;
 bool in_use(const ll::Blob& b) {
+    // The shared pool: no voice keeps an address in its code (its handles name rows, in DDR); a render running it
+    // is past once two block flips have passed, as for every eviction.
+    if (b.cls == ll::kShared) return false;
     for (u32 v = 0; v < kVoiceCount; ++v) {
         const u32 voice = word(reinterpret_cast<u32>(stock_voice_wrappers) + 4 * v);
         if (voice - 0x80000000u >= 0x10000000u || *reinterpret_cast<const volatile unsigned char*>(voice + kTaken) == 0xff) continue;
@@ -291,7 +294,10 @@ void case_status(u32 slot, u32 number, bool skipped) {
     if (slot == ll::kNone) return;
     const ll::State& s = sdk_l2_state;
     const u32 i = ll::find(table(), number, ll::class_of(slot));
-    kept.state = i == ll::kNone ? 2 : s.at[i] && !s.leaving[i] ? 1 : skipped ? 4 : s.missed[i] ? 3 : 5;
+    // A loaded machine runs from L2 only with the shared pool there too (l2_loader.hpp kShared).
+    const u32 pool = i != ll::kNone && s.added[i] ? ll::find(table(), ll::kSharedNumber, ll::kShared) : ll::kNone;
+    const bool with_pool = pool == ll::kNone || (s.at[pool] && !s.leaving[pool]);
+    kept.state = i == ll::kNone ? 2 : s.at[i] && !s.leaving[i] && with_pool ? 1 : skipped ? 4 : s.missed[i] ? 3 : 5;
     kept.set = 1;
 }
 void run(bool sync) {

@@ -1890,7 +1890,7 @@ def l2_loader_plans(directory, tools, profile, machines, runtime_members, name='
     """Every served machine's plan and its table verdicts, from the linked module: ({owner: plan}, [left],
     {site: verdict}). A browser kit carries those of its export's whole collection (tooling/browser_kit.py)."""
     program, view, code, _symbols = l2_loader_view(directory, tools, profile, machines, runtime_members, name)
-    found, left = l2_loader.plans(program, machines)
+    found, left = l2_loader.plans(program, l2_loader.served(machines))
     for p in found.values():
         l2_loader.dispatch(p, view, code)      # every switch's targets before any proof follows a call into one
     proven = {}
@@ -1902,8 +1902,9 @@ def l2_loader_plans(directory, tools, profile, machines, runtime_members, name='
 def l2_loader_records(directory, tools, profile, linked, runtime_members, found, left, proven):
     """The selection's blobs from the module linked last (l2_loader.finalize), and the records table's address."""
     program, view, _code, symbols = l2_loader_view(directory, tools, profile, linked, runtime_members)
-    blobs, left = l2_loader.finalize_all(found, left, proven, view, [m.id for m in linked], l2_wide_on(profile, linked))
-    looped = l2_loader.loop_calls(program, linked)
+    served = l2_loader.served(linked)
+    blobs, left = l2_loader.finalize_all(found, left, proven, view, [m.id for m in served], l2_wide_on(profile, linked))
+    looped = l2_loader.loop_calls(program, served)
     for b in blobs:
         if b['owner'] in looped:
             b['loop_calls_out'] = looped[b['owner']]      # the report only (veneers inside loops)

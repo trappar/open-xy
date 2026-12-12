@@ -939,6 +939,55 @@ int main() {
         table = generated;
         std::free(first);
     }
+    {
+        // 9. The loaded synths' shared pool (kShared): a generated blob no slot selects, loaded first while a slot
+        // selects a runtime blob, and only then; kept while one does, in focus too; evicted like any other after.
+        reset();
+        ll::Table* generated = table;
+        ll::Table* first = static_cast<ll::Table*>(std::malloc(sizeof(ll::Table) + 16 * sizeof(void*)));
+        first->count = 16;
+        first->range[0] = generated->range[0];
+        for (u32 i = 0; i < 15; ++i) first->blob[i] = generated->blob[i];
+        ll::Blob pool = blobs[15];
+        pool.number = ll::kSharedNumber; pool.cls = ll::kShared;
+        first->blob[15] = &pool;
+        static ll::Live live;
+        ll::start(live, *first);
+        table = &live.table;
+        bool post;
+        require(ll::add(s, live, &blobs[16], &post) == ll::kAdded, "a runtime blob was not added");
+        // Only generated machines selected: the pool stays out.
+        ll::request(s, *table, 0, blobs[0].number);
+        s.pending = 0; job();
+        require(s.at[0] && !s.at[15], "the pool was loaded with no loaded machine selected");
+        // A loaded machine selected: the pool, then it.
+        ll::request(s, *table, 14, blobs[16].number);
+        s.pending = 0; job();
+        require(s.at[15] && !s.leaving[15] && s.at[16], "the pool or the loaded machine was not loaded");
+        require(word(ents[15][0].word) == s.at[15] + ents[15][0].offset, "the pool's word does not name its copy");
+        // Pressure from the other slots: the pool stays while the loaded machine is selected.
+        for (u32 k = 1; k < 60; ++k) {
+            ll::request(s, *table, k % 8, blobs[k % 12].number);
+            s.pending = 0; job();
+            require(s.at[15] && !s.leaving[15], "the pool was evicted while a loaded machine is selected");
+        }
+        // Focus on the loaded machine (the benchmark's load): the pool stays beside it, whatever else goes.
+        require(ll::slot_of(14) == 8, "track 14 is not slot 8");
+        s.focus = 9; s.pending = 0; job(); s.focus = 0;
+        require(s.at[15] && !s.leaving[15] && s.at[16] && !s.leaving[16], "focus on a loaded machine lost the pool");
+        // The loaded machine deselected: the pool is an ordinary blob, evicted when its space is needed.
+        ll::request(s, *table, 14, blobs[12].number);
+        bool evicted = false;
+        for (u32 round = 0; round < 200 && !evicted; ++round) {
+            ll::request(s, *table, round % 8, blobs[round % 12].number);
+            s.focus = round % 8 + 1; s.pending = 0; job(); s.focus = 0;
+            evicted = !s.at[15];
+        }
+        require(evicted && word(ents[15][0].word) == ents[15][0].original, "the unused pool was never evicted");
+        std::printf("shared pool ok: loaded only with a loaded machine, kept while one is selected, evicted after\n");
+        table = generated;
+        std::free(first);
+    }
 #ifdef OPXY_L2_PLACEMENT
     reset();
     placement(tracks);

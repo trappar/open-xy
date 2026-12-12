@@ -94,6 +94,10 @@ struct Range { u32 start, bytes; };
 struct Table { u32 count; Range range[kRanges]; const Blob* blob[]; };
 
 const u32 kNone = 0xffffffffu;
+// A shared blob's class: the loaded synths' voice pool (tooling/l2_loader.py POOL), which no slot selects. A step wants
+// it, first, while a slot selects a machine whose blob was added at run time (add: State::added), so one copy serves
+// every loaded synth; otherwise it is a blob like any other, evicted when its space is needed.
+const u32 kShared = 2, kSharedNumber = 0xfffffffeu;   // its number: loadable.cpp.in sdk_loaded_engine_id
 const u32 kLine = 32;
 const u32 kSlots = 10;
 const u32 kMaxBlobs = 128;
@@ -142,6 +146,7 @@ struct State {
     u32 held[kMaxBlobs];           // the generation it was held in + 1 (0: never): its miss is "held: in use"
     u32 seen[kSlots], seen_ticks[kSlots];   // reconcile: the differing number last seen, and on how many ticks in a row
     u32 removing[kMaxBlobs];       // a runtime blob being removed (remove): never loaded or re-adopted again
+    unsigned char added[kMaxBlobs];  // a blob added at run time (add): a machine loaded from a file
 #ifdef OPXY_L2_WIDE
     u32 wide;                      // the second range: 0 not checked yet, 1 usable, 2 refused (l2_loader.cpp wide_check)
 #endif
@@ -301,7 +306,9 @@ inline u32 decide(const State& s, const Table& t, u32 i, const bool* referenced,
     for (;;) {
         u32 victim = kNone;
         for (u32 j = 0; j < n; ++j)
+            // The shared blob stays while a machine it serves is wanted (in focus: the focus slot's).
             if (s.at[j] && !s.leaving[j] && !busy[j] && !(only != kNone ? j == i : referenced[j]) && !gone[j] &&
+                !(referenced[j] && t.blob[j]->cls == kShared) &&
                 (victim == kNone || s.used[j] < s.used[victim])) victim = j;
         if (victim == kNone) return 0;
         gone[victim] = true;
@@ -346,9 +353,14 @@ inline Result step(State& s, const Table& t, const Platform& p) {
         if (want[k] != kNone) { referenced[want[k]] = true; s.used[want[k]] = s.clock; }
     }
     const u32 only = s.focus ? s.focus - 1 : kNone;
-    u32 list[kSlots];
+    // The shared pool, first, while a slot (the focus slot alone, with a focus) selects a loaded machine.
+    u32 shared = kNone;
+    for (u32 k = 0; k < kSlots && shared == kNone; ++k)
+        if (want[k] != kNone && s.added[want[k]] && (only == kNone || k == only)) shared = find(t, kSharedNumber, kShared);
+    u32 list[kSlots + 1];
     u32 m = 0;
-    if (only == kNone) m = order_of(want, list);
+    if (shared != kNone) { list[m++] = shared; referenced[shared] = true; s.used[shared] = s.clock; }
+    if (only == kNone) m += order_of(want, list + m);
     else if (want[only] != kNone) list[m++] = want[only];
     for (u32 k = 0; k < m; ++k) {
         const u32 i = list[k];
@@ -565,7 +577,7 @@ inline u32 add(State& s, Live& live, const Blob* b, bool* post) {
         if (t.count >= kMaxBlobs) return kFull;
         i = t.count;
     }
-    s.at[i] = 0; s.leaving[i] = 0; s.used[i] = 0; s.missed[i] = 0; s.held[i] = 0; s.removing[i] = 0;
+    s.at[i] = 0; s.leaving[i] = 0; s.used[i] = 0; s.missed[i] = 0; s.held[i] = 0; s.removing[i] = 0; s.added[i] = 1;
     t.blob[i] = b;
     __asm__ __volatile__("" : : : "memory");   // the record before the count that shows it
     if (i == t.count) t.count = i + 1;

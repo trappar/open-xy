@@ -190,6 +190,13 @@ numbered with the slot's engine, and adds it to the loader when the slot is acti
 it to L2 when a track selects the machine, and evicts it, as for a built-in synth. Without
 `L2PL`, without the capability, or when the loader refuses the blob, the part runs from the heap.
 
+The base's voice pool around every loaded synth (`loaded_voices.hpp`) is one blob of its own,
+planned at build time like a machine's (`tooling/l2_loader.py` `POOL`, class 2, number
+`sdk_loaded_engine_id`). Each slot's method table is a fixed row of `sdk_loaded_vtables`
+(`loadable.cpp.in`), so the build knows every row's render word: the one copy serves all slots.
+The loader loads it first, and keeps it, while a track selects a machine whose blob was added
+at run time; otherwise it is evicted like any blob, and the pool runs from DDR.
+
 The loader copies halfwords, so a table at an odd address or of an odd size stays in the heap
 (the record's `tables_kept` says why), for a built-in blob as for a loaded one.
 
@@ -245,7 +252,8 @@ The audio part's one entry, `audio`, is a table of five callbacks with fixed C s
 `(voice, shared, owner)`), `render(voice, shared, owner, output, controls, increments)` and
 `release` (null without `releaseCallback`). `controls` are the eight parameter words, then a
 Shift row's eight. The base reads the table at each call, so the on-chip loader re-points its
-render word at the copy in L2 as it did a method table's (`tooling/l2_hot.py` `LOADED_VTABLE`).
+render word at the copy in L2 as it did a method table's (`tooling/l2_hot.py` `LOADED_VTABLE`),
+and the slot's row's render word at the pool's copy (`POOL_VTABLES`).
 `DESC` 1.4's voice record says what the base holds: the voice's bytes, alignment and zeroed
 prefix (`zeroed_bytes`, [API](api.md)), the voice capacity, the shared state's bytes and
 alignment (the packer reads the zeroed prefix and shared alignment from the compiled part,

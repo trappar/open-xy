@@ -817,15 +817,26 @@ bool voice_shape(const unsigned char* d, u32 bytes, loaded::Shape& shape) {
 // (loaded_voices.hpp), around the placed part's callback table (its entry 0); the Shift
 // row's choices and defaults from DESC's Shift record.
 static_assert(sizeof(loaded::Machine) == @MACHINE_BYTES@, "tooling/loadable.py MACHINE_BYTES");
+// Each slot's method table (loaded_voices.hpp Methods), in one fixed array: every row names the same
+// shared methods, so the on-chip loader serves them as one blob of their own, number
+// sdk_loaded_engine_id, class shared (tooling/l2_hot.py POOL_VTABLES, l2_loader.hpp kShared),
+// re-pointing each row's render word; placement writes only a row's machine-specific words.
+#define OXL_ROW OPXY_LOADED_ROW(reinterpret_cast<const void*>(opxy::platform::kVoiceDefaultMethod))
+#define OXL_ROWS8 OXL_ROW, OXL_ROW, OXL_ROW, OXL_ROW, OXL_ROW, OXL_ROW, OXL_ROW, OXL_ROW
+extern "C" loaded::Methods sdk_loaded_vtables[kSlots] __asm__("sdk_loaded_vtables");
+// In a section of its own under .rodata, as every built-in vtable is, where the loader's plan reads its words.
+loaded::Methods sdk_loaded_vtables[kSlots] __attribute__((section(".rodata.sdk_loaded_vtables"))) = {
+    OXL_ROWS8, OXL_ROWS8, OXL_ROWS8, OXL_ROWS8};
+__asm__(".global sdk_loaded_engine_id\n.set sdk_loaded_engine_id, 0xfffffffe");
 u32 build_machine(Slot& s, const unsigned char* d, u32 bytes, const Part& audio) {
     loaded::Shape shape;
     if (!voice_shape(d, bytes, shape)) return 12;
     const u32 at = take(s, loaded::block_bytes(shape), loaded::block_align(shape));
     if (!at) return 17;
     const unsigned char* row = desc_record(d, bytes, 1, kShiftBytes);
-    s.machine = loaded::build(at_address(at), shape, reinterpret_cast<const loaded::Audio*>(at_address(audio.entries[0])),
+    s.machine = loaded::build(at_address(at), sdk_loaded_vtables[&s - slots], shape,
+                              reinterpret_cast<const loaded::Audio*>(at_address(audio.entries[0])),
                               (get32(d + 8) & 1) != 0, row ? row + 1 : nullptr, row ? row + 9 : nullptr,
-                              reinterpret_cast<const void*>(opxy::platform::kVoiceDefaultMethod),
                               reinterpret_cast<const u32*>(opxy::platform::kPitchIncrements));
     return 0;
 }

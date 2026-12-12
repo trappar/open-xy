@@ -86,7 +86,7 @@ DESC_MORE = struct.Struct('<6I')
 VOICE = struct.Struct('<6I')
 # The base's own bytes per loaded synth (loaded_voices.hpp Machine: its method table and voice
 # pool), which the runtime checks (loadable.cpp.in), so the memory figures are exact.
-MACHINE_BYTES = 3996
+MACHINE_BYTES = 3956
 
 
 def pool_bytes(voice):
