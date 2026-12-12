@@ -22,6 +22,7 @@ import re
 import struct
 import zlib
 
+from . import l2_loader
 from .adapters import expand, stock_labels
 from .formats import elf32, elf_sections, require
 
@@ -42,12 +43,13 @@ SECTION = struct.Struct('<4sIII')  # tag offset bytes version-and-flags
 # a non-critical one.
 CRITICAL = 1 << 16
 # Each tag this standard version defines: (major, minor, critical).
-# GUIP is not critical: a runtime that does not read it shows the generic page instead.
+# GUIP is not critical: a runtime that does not read it shows the generic page instead. Nor
+# is L2PL: without it (or without the on-chip loader) the part runs from the heap.
 KNOWN = {b'IDNT': (1, 0, True), b'DESC': (1, 2, True), b'REQS': (1, 0, True), b'AUDP': (1, 0, True),
          b'NEED': (1, 0, True), b'GUIP': (1, 0, False), b'CONT': (1, 0, False), b'META': (1, 0, False),
-         b'SRCD': (1, 0, False), b'SUMS': (1, 0, False)}
+         b'SRCD': (1, 0, False), b'SUMS': (1, 0, False), b'L2PL': (1, 0, False)}
 # The runtime's side: the tags it reads and the majors it knows.
-READS = {b'IDNT': 1, b'DESC': 1, b'REQS': 1, b'AUDP': 1, b'NEED': 1, b'GUIP': 1, b'SUMS': 1}
+READS = {b'IDNT': 1, b'DESC': 1, b'REQS': 1, b'AUDP': 1, b'NEED': 1, b'GUIP': 1, b'SUMS': 1, b'L2PL': 1}
 STANDARDS = (3, 3)  # the standard versions this runtime loads, oldest to newest
 # Capabilities a file may need (NEED) that this runtime provides.
 CAPABILITIES = ('memory.voices', 'memory.shared')
@@ -239,22 +241,24 @@ def folder_of(root):
     return f'{root}/{FOLDER}'
 
 
-def generate(directory, machines, root, preload=False, disagree=None):
+def generate(directory, machines, root, preload=False, disagree=None, l2=False):
     """loadable.cpp: the runtime (index, slots, loader, export table, the generic page and
     the searched tables). It holds nothing per loadable machine on either role; it is
     sized only by the number of built-in machines, whose table rows it copies
     (machine_tables.cpp builds them from their records). `preload` (--loadable-preload)
     has the GUI role place every enabled machine's audio part as well, for the benchmark,
     which runs there. `disagree` (--loadable-disagree, development) is a machine ID the GUI
-    role reports with a wrong CRC, so the processors disagree about it."""
-    require(type(preload) is bool, 'Preload must be a boolean')
+    role reports with a wrong CRC, so the processors disagree about it. `l2`: the build links
+    the on-chip loader (l2_loader), so the audio role reads each file's L2PL and adds its blob
+    when the machine is activated."""
+    require(type(preload) is bool and type(l2) is bool, 'Preload and l2 must be booleans')
     require(disagree is None or isinstance(disagree, str) and ID.fullmatch(disagree), 'Invalid machine ID to disagree on')
     folder = folder_of(root)
     declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_NAMES)]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
                   STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1,
-                  PRELOAD='true' if preload else 'false', DISAGREE=disagree or '',
+                  PRELOAD='true' if preload else 'false', DISAGREE=disagree or '', L2='true' if l2 else 'false',
                   ASSET=GENERIC_ASSET, MESSAGES=', '.join('"' + MESSAGES.get(r, 'did not load') + '"' for r in range(32)),
                   DISPLAY_REASONS=', '.join('"' + DISPLAY_REASONS.get(r, str(r)) + '"' for r in range(32)),
                   EXPORTS=', '.join(f'reinterpret_cast<const void*>(&sdk_export_{k})' for k in range(len(EXPORT_NAMES))))
@@ -950,13 +954,67 @@ def gui_requests(m):
     return [(DISPLAY_STATE, display['stateBytes'], display['stateAlignment'])]
 
 
-def pack_machine(m, part, gui=None):
-    """A machine's file from its linked audio part and, when given, its GUI part (CONT
-    added by the package)."""
+# L2PL 1.0 (the audio part's on-chip-loader blob): blob bytes, then the counts of segments,
+# entries, patches, table addresses and part halves; then those rows, 32-bit words each.
+L2PL = struct.Struct('<6I')
+L2PL_LIMITS = dict(segments=64, entries=16, patches=4096, addresses=1024)  # l2_loader.hpp kMax*
+
+
+def encode_l2pl(blob, address, image_bytes):
+    """L2PL 1.0 from a blob record (tooling/l2_loader.py finalize) of the part's own link at
+    `address`, every address in it made part-relative, for the part placed anywhere:
+    segments (part offset of the source, bytes, blob offset), entries (part offsets of the
+    vtable word and of the function it names, blob offset), patches (blob offset, halfword)
+    and table addresses (blob offset, high, blob target) as finalize gives them, and part
+    halves (blob offset, high, part offset): a veneer's immediates when it jumps into the
+    part (into its code left in DDR), which the device resolves at the part's address. A
+    veneer out of the part (stock, the base's exports) keeps its absolute target."""
+    inside = lambda a, n: address <= a and a + n <= address + image_bytes
+    require(all(inside(s, n) for s, n, _o in blob['segments']), 'L2PL: a segment outside the part')
+    require(all(inside(w, 4) and inside(o, 2) for w, o, _x in blob['entries']), 'L2PL: an entry outside the part')
+    first = -(-blob['code_bytes'] // 4) * 4   # finalize's veneers: after the code, P2.H, hi, P2.L, lo, JUMP (P2)
+    patches, halves = dict(blob['patches']), []
+    for n in range(blob['veneers']):
+        at = first + l2_loader.VENEER_BYTES * n
+        target = patches[at + 2] << 16 | patches[at + 6]
+        require(patches[at] == l2_loader.VENEER[0] and patches[at + 4] == l2_loader.VENEER[2], 'L2PL: not a veneer')
+        if inside(target, 2):
+            halves += [(at + 2, 1, target - address), (at + 6, 0, target - address)]
+            del patches[at + 2], patches[at + 6]
+    rows = dict(segments=[(s - address, n, o) for s, n, o in blob['segments']],
+                entries=[(w - address, o - address, x) for w, o, x in blob['entries']],
+                patches=sorted(patches.items()), addresses=list(blob['addresses']))
+    require(all(len(rows[k]) <= n for k, n in L2PL_LIMITS.items()) and
+            len(rows['patches']) + len(halves) <= L2PL_LIMITS['patches'], 'L2PL: over the loader\'s limits')
+    out = L2PL.pack(blob['bytes'], *(len(rows[k]) for k in ('segments', 'entries', 'patches', 'addresses')), len(halves))
+    for k in ('segments', 'entries', 'patches', 'addresses'):
+        out += b''.join(struct.pack(f'<{len(r)}I', *r) for r in rows[k])
+    return out + b''.join(struct.pack('<3I', *h) for h in halves)
+
+
+def decode_l2pl(data, at):
+    """The blob record L2PL resolves to for a part placed at `at` (as the device does,
+    loadable.cpp.in l2_prepare), in finalize's shape: bytes, segments, entries, patches
+    (part halves included, sorted) and addresses."""
+    total, *counts = L2PL.unpack_from(data)
+    rows, offset = [], L2PL.size
+    for count, width in zip(counts, (3, 3, 2, 3, 3)):
+        rows.append([struct.unpack_from(f'<{width}I', data, offset + 4 * width * i) for i in range(count)])
+        offset += 4 * width * count
+    require(offset == len(data), 'L2PL: its length is not its rows\'')
+    segments, entries, patches, addresses, halves = rows
+    patches = patches + [(o, (at + p) >> 16 if high else (at + p) & 0xffff) for o, high, p in halves]
+    return dict(bytes=total, segments=[(at + s, n, o) for s, n, o in segments],
+                entries=[(at + w, at + o, x) for w, o, x in entries], patches=sorted(patches), addresses=addresses)
+
+
+def pack_machine(m, part, gui=None, l2=None):
+    """A machine's file from its linked audio part and, when given, its GUI part and its
+    on-chip-loader blob (L2PL, encode_l2pl) (CONT added by the package)."""
     sections = [(b'IDNT', encode_idnt(m.native_name)), (b'DESC', encode_desc(m.definition, artwork=artwork(m) if gui else None)),
                 (b'REQS', encode_reqs(part['requests'], gui=gui_requests(m) if gui else ())),
                 (b'NEED', encode_strings(needs(m, part))), *([(b'GUIP', encode_part(gui))] if gui else []),
-                (b'AUDP', encode_part(part)),
+                (b'AUDP', encode_part(part)), *([(b'L2PL', l2)] if l2 else []),
                 (b'META', encode_meta({'name': getattr(m, 'name', m.id), 'description': getattr(m, 'description', ''),
                                        'packer': 'open-xy tooling/loadable.py', 'abi': f'{ABI_MAJOR}.{ABI_MINOR}'}))]
     return pack(m.id, sections, flags=HAS_GUI_PART if gui else 0)
@@ -973,18 +1031,21 @@ def without_gui(data, id=None, name=None):
     return pack(sections=sections, **dict(fields, id=id or fields['id'], flags=fields['flags'] & ~HAS_GUI_PART))
 
 
-def link_body(directory, tools, execute, m, objects, address, room, exports, gui_objects=(), gui_room=0):
+def link_body(directory, tools, execute, m, objects, address, room, exports, gui_objects=(), gui_room=0, l2=None):
     """The machine's file, linked against module.elf's symbols: its audio part from
     `objects` and, from `gui_objects`, its GUI part (the display unit); a summary; its audio
     image as linked at `address` (for the stack bound). Checks that the reference loader
-    placing each part at `address` reproduces its link there, blocks included."""
+    placing each part at `address` reproduces its link there, blocks included. `l2`, when
+    given, makes the part's on-chip-loader blob from its link: l2(name of the part's link,
+    address) gives a blob record (tooling/l2_loader.py finalize) and its report."""
     directory = Path(directory)
     part = link_part(directory, tools, execute, f'{m.id}.loadable', [directory / o for o in objects],
                      directory / 'module.elf', address, room, exports, [f'{m.prefix}_{e}' for e in ENTRIES])
     gui = link_part(directory, tools, execute, f'{m.id}.gui', [directory / o for o in gui_objects],
                     directory / 'module.elf', address, gui_room, exports,
                     [f'_{m.prefix}_{e}' for e in GUI_ENTRIES]) if gui_objects else None
-    data = pack_machine(m, part, gui)
+    blob, l2_report = l2(f'{m.id}.loadable.{address:x}', address) if l2 else (None, None)
+    data = pack_machine(m, part, gui, encode_l2pl(blob, address, len(part['image'])) if blob else None)
     placed = place(data, address, address + room + len(data) + 2 * LINE, exports, m.id)
     require(placed['at'] == address and placed['image'] == part['linked'] and
             [b[0] for b in placed['blocks']] == part['block_starts'], f'{m.id}: placing the file does not reproduce the link')
@@ -992,6 +1053,8 @@ def link_body(directory, tools, execute, m, objects, address, room, exports, gui
                    requests=[dict(purpose=p, bytes=n, align=a) for p, n, a in part['requests']],
                    imports=[EXPORT_NAMES[i] for i in part['imports']], file_bytes=len(data),
                    fixups=len(part['fixups']), used_bytes=placed['end'] - address)
+    if l2_report:
+        summary['l2'] = l2_report
     if gui:
         f = checked(data, address, address + 0x1000000, m.id)
         blocks = [(p, n, a) for role, p, n, a in f['requests'] if role == ROLE_GUI]

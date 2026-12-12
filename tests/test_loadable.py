@@ -158,6 +158,55 @@ class File(unittest.TestCase):
         self.assertFalse(L.encode_call(bytearray(4), 0, 0, 2))
 
 
+class L2Part(unittest.TestCase):
+    """L2PL: a part's on-chip-loader blob, made part-relative from its link and resolved where the part is placed."""
+    LINKED, IMAGE = 0x8d300000, 0x2000
+
+    def blob(self, veneers):
+        # finalize's shape: 0x100 code bytes, then a veneer per target (P2.H, hi, P2.L, lo, JUMP (P2)).
+        patches = [(0x10, 0xe300), (0x12, 0x40)]
+        for n, target in enumerate(veneers):
+            at = 0x100 + 10 * n
+            patches += [(at, 0xe14a), (at + 2, target >> 16), (at + 4, 0xe10a), (at + 6, target & 0xffff),
+                        (at + 8, 0x0052)]
+        return dict(bytes=0x140, code_bytes=0x100, veneers=len(veneers), patches=sorted(patches),
+                    segments=[(self.LINKED + 0x40, 0x100, 0), (self.LINKED + 0x1800, 0x20, 0x120)],
+                    entries=[(self.LINKED + 0x1900, self.LINKED + 0x60, 0x20)], addresses=[(0x30, 1, 0x120)])
+
+    def test_resolved_where_the_part_is_placed(self):
+        stock, inside = 0x8d4dd728, self.LINKED + 0x800   # a veneer to stock, one into the part's DDR code
+        data = L.encode_l2pl(self.blob([stock, inside]), self.LINKED, self.IMAGE)
+        placed = 0x8c0e1ca0
+        got = L.decode_l2pl(data, placed)
+        self.assertEqual(got['segments'], [(placed + 0x40, 0x100, 0), (placed + 0x1800, 0x20, 0x120)])
+        self.assertEqual(got['entries'], [(placed + 0x1900, placed + 0x60, 0x20)])
+        self.assertEqual(got['addresses'], [(0x30, 1, 0x120)])
+        want = dict(self.blob([stock, placed + 0x800])['patches'])
+        self.assertEqual(dict(got['patches']), want)
+        # Placed where it was linked, it is the blob finalize made.
+        same = L.decode_l2pl(data, self.LINKED)
+        self.assertEqual(same['patches'], self.blob([stock, inside])['patches'])
+
+    def test_refused(self):
+        blob = self.blob([])
+        blob['segments'] = [(self.LINKED + self.IMAGE - 0x10, 0x20, 0)]
+        with self.assertRaises(ValueError):
+            L.encode_l2pl(blob, self.LINKED, self.IMAGE)
+        blob = self.blob([])
+        blob['entries'] = [(self.LINKED - 4, self.LINKED, 0)]
+        with self.assertRaises(ValueError):
+            L.encode_l2pl(blob, self.LINKED, self.IMAGE)
+
+    def test_runtime_reads_it(self):
+        text = (Path(L.__file__).parents[1] / 'sdk/platform/opxy-1.2.1' / L.TEMPLATE).read_text(encoding='utf-8')
+        prepare = text[text.index('u32 l2_prepare('):text.index('// The frame\'s bytes')]
+        # The record's own length, every part offset inside the image, the blob numbered by the slot.
+        self.assertIn('n != 24 + 12 * (segments + entries + addresses + halves) + 8 * patches', prepare)
+        self.assertIn('*b = {s.engine, 0, get32(d)', prepare)
+        self.assertEqual(L.KNOWN[b'L2PL'], (1, 0, False))
+        self.assertIn('"L2PL"', text)
+
+
 class GuiPart(unittest.TestCase):
     def test_round_trip(self):
         data = gui_file()
@@ -364,7 +413,7 @@ class Glue(unittest.TestCase):
         self.assertIn('const u32 kRows = 2 + kSlots;', text)  # one built-in machine's rows, plus a terminator
         self.assertIn('const char kAsset[] = "xymod.svg";', text)
         # The GUI role reads GUIP (all majors 1) and logs why a slot got the generic page.
-        self.assertIn('const char* const kTags[] = {"IDNT", "DESC", "REQS", "AUDP", "NEED", "GUIP", "SUMS"};', text)
+        self.assertIn('const char* const kTags[] = {"IDNT", "DESC", "REQS", "AUDP", "NEED", "GUIP", "SUMS", "L2PL"};', text)
         self.assertIn('const char* const kDisplayReasons[32] = {"ok", "no-part", "no-display", "budget", "no-state", ', text)
         self.assertEqual({t: v for t, v in L.READS.items()}, dict.fromkeys(L.READS, 1))
         for name in ('qqbuilt', 'qqsift', 'qqother'):  # nothing per machine, on either role
@@ -410,7 +459,8 @@ class Glue(unittest.TestCase):
         self.assertIn('give_back(s);  // logs each block (emit): before this slot\'s line\n            s.reason = v;', decide)
         # The audio role decides in bg_worker, never in the receiver or the audio task.
         tick = body('void sdk_loader_tick() {')
-        self.assertIn('(0x8d4dd728)(nullptr, 0, &agree_job, 0);', tick)
+        self.assertIn('void (*job)(void*) = &agree_job;', tick)
+        self.assertIn('(0x8d4dd728)(nullptr, 0, job, 0);', tick)
         self.assertIn('kAudioWait', tick)
         receiver = body('u32 sdk_loader_board(void* board, const unsigned char* message) {')
         self.assertIn('stock<u32(void*, const unsigned char*)>(0x8d5aeb58)(board, message)', receiver)

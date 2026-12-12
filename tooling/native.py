@@ -1176,6 +1176,10 @@ def service_fallbacks(services, shared=False):
         # stock's own routine, and no L2 tick.
         fallbacks.setdefault('telemetry', {})['sdk_telemetry_tick'] = 'kit_absent'
         fallbacks.setdefault(l2_loader.SERVICE, {})['sdk_l2_tick'] = 'kit_absent'
+        # And it adds a loaded machine's blob and asks where it runs (sdk_l2_add, sdk_l2_where): 0 says the build has
+        # no on-chip loader.
+        fallbacks[l2_loader.SERVICE]['sdk_l2_add'] = 'kit_absent'
+        fallbacks[l2_loader.SERVICE]['sdk_l2_where'] = 'kit_absent'
     if 'l2_loader' in services:
         # The on-chip loader's tick runs stock's background service through the audio transport's handler when
         # the build links it; kit_absent tells it to call stock's own routine (l2_loader_hooks.s).
@@ -1626,8 +1630,9 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
             obj = directory / name
             obj.parent.mkdir(parents=True, exist_ok=True)
             if step == 'loadable':  # the run-time loader (tooling/loadable.py generate), compiled as an SDK unit
-                sdk_how[name] = ('cxx', str(loadable.generate(obj.parent, machines, loadable_root,
-                                                              loadable_preload, loadable_disagree)), includes(), defines)
+                sdk_how[name] = ('cxx', str(loadable.generate(obj.parent, machines, loadable_root, loadable_preload,
+                                                              loadable_disagree, l2_loader.SERVICE in data_services)),
+                                 includes(), defines)
             else:
                 sdk_how[name] = (sdk_unit if input_features else plain_sdk_unit)(obj.parent, step)
 
@@ -1704,7 +1709,8 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
             objects = [name for name, owner, step in plan([m], profile) if loadable.is_body(owner, step)]
             gui_objects = [name for name, owner, step in plan([m], profile) if loadable.is_gui_part(owner, step)]
             data, image, summary = loadable.link_body(directory, tools, execute, m, objects, address, rooms[m.id], exports,
-                                                      gui_objects, gui_rooms.get(m.id, 0))
+                                                      gui_objects, gui_rooms.get(m.id, 0),
+                                                      l2_part(directory, tools, m, objects))
             # The index numbers it by the layout (the manager's rule; docs/loadable-standard.md section 5).
             summary.update(engine=m.identity['engine'], page=m.identity['page'])
             index.append((m.id, summary['engine'], summary['page'], True))
@@ -1822,6 +1828,40 @@ def l2_loader_view(directory, tools, profile, machines, runtime_members, name='m
     sections_at = l2_loader.input_sections((directory / (name + '.map')).read_text(encoding='utf-8'))
     view = l2_loader.Link(objects, sections_at, l2_loader.Image(sections), symbols)
     return program, view, l2_escape.Code(execute([tools['objdump'], '-d', directory / (name + '.elf')])), symbols
+
+
+def l2_part(directory, tools, m, objects):
+    """For a loaded machine (tooling/loadable.py link_body): its blob from its audio part's own link, as
+    l2_loader_plans and l2_loader_records make one from the module's (one table capacity: the first range's). The part
+    holds no number: the device gives the blob the slot's engine number. Returns l2(name, address) -> (blob or None,
+    the report: the blob's sizes, or why it has none)."""
+    directory = Path(directory)
+
+    def l2(name, address):
+        names = list(objects)
+        program = l2_hot.Program(l2_hot.read_objects(directory, names, ()),
+                                 {n: (directory / n).with_suffix('.s') for n in names
+                                  if (directory / n).with_suffix('.s').is_file()}, (), set())
+        found, left = l2_loader.plans(program, [m])
+        if m.id not in found:
+            return None, dict(reason=left[0]['reason'] if left else 'no plan')
+        sections, symbols = elf32(read(directory / f'{name}.elf'))
+        symbols = dict(symbols, **{found[m.id]['number']: dict(value=0)})
+        # The part's map names each object by its path: the plan names them as the module's map does.
+        prefix = str(directory) + '/'
+        sections_at = {(o[len(prefix):] if o.startswith(prefix) else o, s): at for (o, s), at in
+                       l2_loader.input_sections((directory / f'{name}.elf.map').read_text(encoding='utf-8')).items()}
+        view = l2_loader.Link(program.objects, sections_at, l2_loader.Image(sections), symbols)
+        code = l2_escape.Code(execute([tools['objdump'], '-d', directory / f'{name}.elf']))
+        l2_loader.dispatch(found[m.id], view, code)
+        proven = l2_loader.verdicts(found[m.id], view, code)
+        blobs, left = l2_loader.finalize_all(found, left, proven, view, [m.id])
+        if not blobs:
+            return None, dict(reason=left[0]['reason'] if left else 'no blob')
+        b = blobs[0]
+        return b, dict(bytes=b['bytes'], code_bytes=b['code_bytes'], veneers=b['veneers'],
+                       tables=len(b['tables']), tables_kept=len(b['tables_kept']))
+    return l2
 
 
 def l2_loader_plans(directory, tools, profile, machines, runtime_members, name='module'):
