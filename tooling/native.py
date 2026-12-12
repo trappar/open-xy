@@ -1222,7 +1222,8 @@ def records_object(directory, tools, machines):
     source = (directory / records.OBJECT).with_suffix('.s')
     source.parent.mkdir(exist_ok=True)
     # A loadable machine has no record: the runtime registers it from its file (loadable.cpp.in).
-    source.write_text(records.assembly([m for m in machines if not loadable.loaded(m)]), encoding='utf-8', newline='\n')
+    source.write_text(records.assembly([m for m in machines if not loadable.loaded(m)],
+                                       any(loadable.loaded(m) for m in machines)), encoding='utf-8', newline='\n')
     execute([tools['as'], '-mcpu=bf707', '-o', directory / records.OBJECT, source])
     obj = directory / records.OBJECT
     obj.write_bytes(normalize_object(read(obj)))
