@@ -347,6 +347,12 @@ class Glue(unittest.TestCase):
                 text = Path(make(Path(folder), 'startup')[1]).read_text()
                 self.assertEqual('sdk_loader_event(1);' in text, hooked)
 
+    def test_naming_loadable_machines_keeps_the_collections_inputs(self):
+        # The late-block counter (--profiling on) is one of them: losing it dropped its hooks from the image.
+        from tooling import native
+        machines = native.Collection([machine('fm2op', False), machine('sift', False)], (), {native.LATE_BLOCKS: True})
+        self.assertEqual(native.collection_inputs(native.with_loadable(machines, [])), {native.LATE_BLOCKS: True})
+
     def test_default_build_has_no_loadable_part(self):
         from tooling import native
         machines = [machine('fm2op', False), machine('sift', False)]

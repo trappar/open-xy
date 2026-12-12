@@ -2849,7 +2849,7 @@ def with_loadable(machines, ids):
     require(len(set(ids)) == len(ids), 'A loadable machine is named twice')
     # Its place in the list (from 1): the order the device places the bodies in.
     machines = Collection([dataclasses.replace(m, loadable=ids.index(m.id) + 1) if m.id in ids else m for m in machines],
-                          extensions_of(machines))
+                          extensions_of(machines), collection_inputs(machines))
     loadable.check_machines(machines)
     return machines
 
