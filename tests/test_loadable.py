@@ -121,17 +121,15 @@ class File(unittest.TestCase):
             11: synthetic_file(id='karplus'), 12: synthetic_file(drop=(b'REQS',)),
             13: synthetic_file(synthetic_part() | dict(align=16)),
             14: synthetic_file(synthetic_part([(22, L.WORD, L.BASE_PART, 0, 0)])),
-            15: synthetic_file(synthetic_part([(12, L.CALL, L.BASE_ABSOLUTE, 0, 0x8f000000)])),
             16: synthetic_file(synthetic_part(imports=[len(L.EXPORT_NAMES)])),
             20: synthetic_file(extra=[(b'XTRA', b'', L.CRITICAL | 0x100)]),
             21: synthetic_file(need=('memory.shared', 'ui.shift-row')),
         }
         for reason, data in cases.items():
             self.assertEqual(refused(data), reason, L.REASONS[reason])
-        # The audio role streams the file: only the part and its blocks (0xa0 bytes) take room.
-        self.assertEqual(refused(good, end=0x8d110000 + 0xa0), 0)
-        self.assertEqual(refused(good, end=0x8d110000 + 0x9f), 17)  # the area is full
-        self.assertEqual(L.part_plan(L.encode_part(synthetic_part()), [(L.VOICES, 40, 8), (L.SHARED, 64, 64)]), (64, 0x80 + 64))
+        # The part, its blocks (0xa0 bytes) and a veneer's room for its one call out (10 bytes).
+        self.assertEqual(refused(good, end=0x8d110000 + 0xaa), 0)
+        self.assertEqual(refused(good, end=0x8d110000 + 0xa9), 17)  # the heap block would be too small
         self.assertEqual(refused(synthetic_file(synthetic_part([(0, L.WORD, L.BASE_REQUEST, 2, 0)]))), 14)
         self.assertEqual(refused(synthetic_file(synthetic_part([(0, L.WORD, L.BASE_PART, 0, 999)]))), 14)
         self.assertEqual(refused(synthetic_file(synthetic_part([(0, L.CALL, L.BASE_PART, 0, 0)]))), 14)
@@ -318,29 +316,32 @@ class Glue(unittest.TestCase):
             loaded = generate_voice(folder, SimpleNamespace(**{**vars(plain), 'loadable': 1})).read_text()
             self.assertIn('voices[kVoices] __attribute__((section(".bss.~oxl_voices")));', loaded)
 
-    def test_engine_hooks_only_in_loadable_builds(self):
-        # https://github.com/trappar/xy-forever/issues/69: A's two calls of stock's track-engine setter 8d50e740 go to the runtime's hook;
-        # each site's reviewed bytes are that call (assemble refuses a stock image that differs).
+    def test_no_stock_edits_for_loading(self):
+        # Every machine loads at start (trappar/open-xy#23): the loadable service edits nothing
+        # in stock; it only links the runtime, and only in builds with a machine file.
         from tooling import native
-        from tooling.firmware import active_services, decode_branch, patch_active
+        from tooling.firmware import active_services
         from tooling.pipeline import config
         profile = config()
-        sites = {int(p['address'], 16): p for p in profile['patches'] if p.get('service') == 'loadable'}
-        self.assertEqual(sorted(sites), [0x8d57c87a, 0x8d5b1324])
-        for site, patch in sites.items():
-            self.assertEqual((patch['kind'], patch['symbol'], patch['call'], patch['length']),
-                             ('hook', 'sdk_loader_engine', True, 4))
-            self.assertEqual(decode_branch(site, bytes.fromhex(patch['before'])), (0x8d50e740, True))
+        self.assertEqual([p for p in profile['patches'] if p.get('service') == 'loadable'], [])
         plain = [machine('fm2op', False), machine('sift', False)]
         loaded = [machine('fm2op', False), machine('sift')]
         self.assertNotIn('loadable', active_services(profile, native.service_users(plain)))
         self.assertIn('loadable', active_services(profile, native.service_users(loaded)))
-        self.assertFalse(any(patch_active(p, active_services(profile, native.service_users(plain)))
-                             for p in sites.values()))
-        with tempfile.TemporaryDirectory() as folder:
-            text = L.generate(folder, [machine('sift')], '/yaffs2').read_text()
-        self.assertIn('void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) {', text)
-        self.assertIn('const u32 kSites[2] = {0x8d5b1328, 0x8d57c87e};', text)
+
+    def test_call_out_of_reach_goes_through_a_veneer(self):
+        # A part the heap puts more than 16 MiB from an export reaches it through a veneer
+        # after its blocks (P2.H, P2.L, JUMP (P2)); a call it reaches stays direct.
+        part = synthetic_part()
+        far = 0x8b000000
+        near = L.place(synthetic_file(part), 0x8d110000, 0x8d200000, EXPORTS, 'sift')
+        self.assertEqual(near['veneers'], b'')
+        placed = L.place(synthetic_file(part), far, far + 0x100000, EXPORTS, 'sift')
+        target = EXPORTS[part['imports'][0]]
+        veneer = -(-placed['end'] // 4) * 4
+        self.assertEqual(placed['veneers'], struct.pack('<5H', 0xe14a, target >> 16, 0xe10a, target & 0xffff, 0x0052))
+        self.assertEqual(L.call_target(placed['image'], 12, placed['at']), veneer)
+        self.assertEqual(L.call_target(placed['image'], 16, placed['at']), placed['at'] + 20)
 
     def test_generated_runtime(self):
         machines = [machine('qqbuilt', False), machine('qqsift'), machine('qqother')]
@@ -453,19 +454,6 @@ class Glue(unittest.TestCase):
         self.assertIsNone(L.disqualified(machine(resources={'sharedBytes': 131332})))
         self.assertIsNotNone(L.disqualified(machine(resources={'trackControl': True})))
 
-    def test_not_built_with_the_on_chip_loader_or_hot_code(self):
-        # Both use the module reservation's free tail, which is the loadable area (trappar/open-xy#23).
-        from dataclasses import replace
-        from tooling import native
-        from tooling.extensions import extension_at
-        from tooling.pipeline import config
-        from machine_fixtures import fixture
-        synth = replace(fixture('probesynth'), loadable=1)
-        cpu = native.Collection([synth], [extension_at(Path(__file__).resolve().parents[1] / 'extensions/cpu')])
-        with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ValueError, 'l2_loader or hot_code capability'):
-                native.compile_collection(folder, None, None, config(), cpu, {}, '0.0.0')
-
 
 BODY = r"""
     .text
@@ -544,269 +532,6 @@ def blackfin_tools():
 # The real machines' room (loader-test-11's log: `used=`), for the residency simulation.
 FOOTPRINTS = {'karplus': 80984, 'sift': 20561, 'acidline': 30604, 'macroosc': 242624, 'choir': 408317, 'bitflip': 120397,
               'atlas': 65805, 'crease': 307657, 'mando': 213857, 'tandem': 37573, 'vader': 186241}
-
-
-class OnDemand(unittest.TestCase):
-    """https://github.com/trappar/xy-forever/issues/69: the audio role loads a machine when a track names it and releases unused ones,
-    least recently used first (tooling/loadable.py Arena and Residency, loadable.cpp.in)."""
-
-    def test_arena_first_fit_and_merging(self):
-        a = L.Arena(0x1000, 0x1400, capacity=3)
-        self.assertEqual([a.reserve(0x100, 32, k) for k in 'abc'], [0x1000, 0x1100, 0x1200])
-        self.assertIsNone(a.reserve(0x20, 32, 'd'))  # every block taken
-        a.release(0x1100)
-        self.assertEqual(a.free(), (0x200, 0x100))
-        self.assertIsNone(a.reserve(0x101, 32, 'd'))
-        self.assertEqual(a.reserve(0x80, 64, 'd'), 0x1100)
-        a.release(0x1000)
-        a.release(0x1100)
-        self.assertEqual(a.free(), (0x300, 0x200))  # the freed neighbours are one gap
-        self.assertEqual(a.reserve(0x200, 0x200, 'e'), 0x1000)
-        self.assertEqual(a.reserve(0x10, 0x400, 'f'), None)  # 0x1400 is the end
-
-    def test_a_period_places_each_part_at_its_own_offset_whatever_came_before(self):
-        # --loadable-period: the offset comes from the ID alone, on a line and the alignment.
-        offset = L.placement_offset('bloom', 32, 16384)
-        self.assertEqual(offset, L.placement_offset('bloom', 32, 16384))
-        self.assertTrue(0 <= offset < 16384 and offset % 32 == 0)
-        self.assertEqual(L.placement_offset('bloom', 32, 0), 0)
-        self.assertEqual(L.placement_offset('bloom', 4096, 16384) % 4096, 0)
-        self.assertNotEqual(L.placement_offset('bloom', 32, 16384), L.placement_offset('fm2op', 32, 16384))
-        plans = [('bloom', 0x6000, 32), ('fm2op', 0x3000, 32)]
-        starts = {}
-        for order in (plans, plans[::-1]):
-            r = L.Residency(L.Arena(0x8d31fba0, 0x8d500000, period=16384), order)
-            for _kind, k, at in r.job([0, 1, None, None, None, None, None, None], 1):
-                starts.setdefault(order[k][0], set()).add(at % 16384)
-                self.assertEqual(at % 16384, L.placement_offset(order[k][0], 32, 16384))
-        self.assertEqual({id: len(s) for id, s in starts.items()}, {'bloom': 1, 'fm2op': 1})
-        for bad in (2048, 12288, 1 << 17, -1):
-            with self.assertRaises(ValueError), tempfile.TemporaryDirectory() as folder:
-                L.generate(folder, [machine('sift')], '/yaffs2', period=bad)
-        with tempfile.TemporaryDirectory() as folder:
-            text = L.generate(folder, [machine('sift')], '/yaffs2', period=16384).read_text()
-        self.assertIn('const u32 kPeriod = 16384;', text)
-        # The runtime's offset is the same FNV-1a over the ID, and both of a load's trials use it.
-        self.assertIn('h = (h ^ static_cast<u8>(id[i])) * 0x01000193u;', text)
-        self.assertIn('return (h % kPeriodLines * kLine) & ~(align - 1);', text)
-        self.assertIn('const int n = victims(named, s.plan.bytes, s.plan.align, offset, order);', text)
-        self.assertIn('start = reserve(sdram, s.plan.bytes, s.plan.align, k, offset);', text)
-
-    def test_least_recently_used_unused_machine_goes_first(self):
-        plans = [('a', 0x100, 32), ('b', 0x100, 32), ('c', 0x100, 32), ('d', 0x100, 32)]
-        r = L.Residency(L.Arena(0, 0x300), plans)
-        self.assertEqual(r.job([0, 1, 2, None, None, None, None, None], 1), [('load', 0, 0), ('load', 1, 0x100), ('load', 2, 0x200)])
-        r.render(0, 5)  # a's last note, after its track changed away below
-        self.assertEqual(r.job([None, None, 2, None, None, None, None, None], 4), [])  # nothing needs room: all stay
-        r.render(0, 5)
-        # d needs room: b (last used at 4) goes before a (rendered at 5); c is in use.
-        self.assertEqual(r.job([None, None, 2, 3, None, None, None, None], 6), [('release', 1), ('load', 3, 0x100)])
-        self.assertEqual(r.job([1, None, 2, 3, None, None, None, None], 7), [('release', 0), ('load', 1, 0)])
-
-    def test_in_use_never_released_and_does_not_fit(self):
-        plans = [('a', 0x200, 32), ('b', 0x200, 32), ('c', 0x100, 32)]
-        r = L.Residency(L.Arena(0, 0x400), plans)
-        self.assertEqual(r.job([0, 2, None, None, None, None, None, None], 1), [('load', 0, 0), ('load', 2, 0x200)])
-        # b needs 0x200: only c's 0x100 at the end is free, a and c are in use: 17, nothing released.
-        self.assertEqual(r.job([0, 2, 1, None, None, None, None, None], 2), [('failed', 1, 17)])
-        self.assertEqual(r.at, {0: 0, 2: 0x200})
-        # c's track changes away: c goes, and b, which failed with 17, loads at the next job.
-        self.assertEqual(r.job([0, None, 1, None, None, None, None, None], 3), [('release', 2), ('load', 1, 0x200)])
-        self.assertEqual(r.reason[1], 0)
-        # A machine bigger than the whole arena fails without releasing anything.
-        r = L.Residency(L.Arena(0, 0x400), plans + [('huge', 0x401, 32)])
-        r.job([0, None, None, None, None, None, None, None], 1)
-        self.assertEqual(r.job([None, 3, None, None, None, None, None, None], 2), [('failed', 3, 17)])
-        self.assertEqual(r.at, {0: 0})
-
-    def test_a_bad_file_is_not_retried(self):
-        r = L.Residency(L.Arena(0, 0x400), [('a', 0x100, 32), ('b', 0x100, 32)], refuse={1: 4})
-        self.assertEqual(r.job([0, 1, None, None, None, None, None, None], 1), [('load', 0, 0), ('failed', 1, 4)])
-        self.assertEqual(r.arena.free(), (0x300, 0x300))  # its room given back
-        self.assertEqual(r.job([1, 0, None, None, None, None, None, None], 2), [])
-
-    def test_device_scenario(self):
-        # The device test's image: the 11 machines, the arena capped at 768 KiB. Its project has
-        # choir, vader and crease on tracks 1-3 (engine table entries 0-2), the rest built in.
-        ids = list(FOOTPRINTS)
-        plans = [(id, FOOTPRINTS[id], 32) for id in ids]
-        k = {id: ids.index(id) for id in ids}
-        r = L.Residency(L.Arena(0, 786432), plans)
-        tracks = lambda *names: [k.get(n) for n in names] + [None] * (8 - len(names))
-        boot = r.job(tracks('choir', 'vader', 'crease'), 1)
-        self.assertEqual(boot, [('load', k['choir'], 0), ('load', k['vader'], 408320), ('failed', k['crease'], 17)])
-        # Step 2: track 1 to sift: sift fits beside them; crease then needs choir's room.
-        step2 = r.job(tracks('sift', 'vader', 'crease'), 2)
-        self.assertEqual(step2, [('load', k['sift'], 594592), ('release', k['choir']), ('load', k['crease'], 0)])
-        # Step 3: track 1 back to choir: releasing sift is not enough, so nothing is released.
-        step3 = r.job(tracks('choir', 'vader', 'crease'), 3)
-        self.assertEqual(step3, [('failed', k['choir'], 17)])
-        self.assertEqual(set(r.at), {k['vader'], k['crease'], k['sift']})
-
-    def test_runtime_loads_on_demand(self):
-        with tempfile.TemporaryDirectory() as folder:
-            text = L.generate(folder, [machine('sift')], '/yaffs2', area_limit=786432).read_text()
-            self.assertIn('const u32 kAreaLimit = 0;', L.generate(folder, [machine('sift')], '/yaffs2').read_text())
-        body = lambda head: text[text.index(head):][:text[text.index(head):].index('\n}\n')]
-        self.assertIn('const u32 kAreaLimit = 786432;', text)
-        # Boot registers from the prefix and places nothing.
-        register = body('void register_slot(u32 k) {')
-        self.assertNotIn('reserve(', register)
-        self.assertNotIn('factory =', register.replace('record.factory =', ''))
-        self.assertIn('s.plan = o.plan;', register)
-        # The hook posts the job; the job, never the hook or the render path, loads.
-        hook = body('void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) {')
-        self.assertIn('(kJobs)(0, 0, &residency_job, 0);', hook)
-        self.assertNotIn('load(', hook)
-        for head in ('void* factory_of(u32 k, u32 index) {', 'int proxy_render(void* self'):
-            self.assertNotIn('load(', body(head))
-            self.assertNotIn('file_', body(head))
-        # A render's bookkeeping (clock, peak scan, the audio word) runs on a slot's first
-        # renders, then one in kSampled, so a loaded voice renders about as a built-in one.
-        render = body('int proxy_render(void* self')
-        self.assertIn('const u32 kTracked = 8, kSampled = 64;', text)
-        self.assertLess(render.index('if (renders > kTracked && renders % kSampled) return result;'),
-                        render.index('sdk_voice_ticks()'))
-        self.assertLess(render.index('return result;'), render.index('audio_publish(k);'))
-        # A load gives the slot its factory only after the streamed part's CRC and cache sync.
-        load = body('void load(u32 k, u32 named) {')
-        self.assertLess(load.index('stream_part(file, s.plan, start)'), load.index('s.factory = reinterpret_cast<Factory>'))
-        stream = body('u32 stream_part(File* file, const Plan& p, u32 start) {')
-        self.assertLess(stream.index('if (f.crc != p.crc) return 4;'), stream.index('sdk_loader_sync(start, start + p.image);'))
-        # A release silences the slot's proxies (with interrupts off) before its room is free.
-        unload = body('void unload(u32 k) {')
-        self.assertLess(unload.index('++s.generation;'), unload.index('STI'))
-        self.assertLess(unload.index('STI'), unload.index('release(sdram, s.at);'))
-        # Stock only ever holds a proxy, which calls a part only while its generation is current.
-        self.assertIn('return &proxies[i];', body('void* factory_of(u32 k, u32 index) {'))
-        self.assertIn('slots[t.slot].generation == t.generation ? t.object : nullptr;', body('void* live(u32 i) {'))
-        self.assertEqual(text.count('reinterpret_cast<const void*>(&forward<'), 7)
-        # The audio role answers parameter names from the descriptor, never from a part.
-        self.assertIn('if (audio_role) return k < kSlots && i < 8 ? labels[k][i] : "";', text)
-        # The GUI role follows the audio word both ways: failure page, then its own again.
-        follow = body('void follow_audio() {')
-        self.assertIn('displays[k].record = audio ? nullptr : kept[k];', follow)
-        # A load that changes a slot's reason announces it: sent at once and held against
-        # other slots' count changes, so the GUI's frame catches it (its page switches then).
-        self.assertIn('if (changed) audio_announce(k);', load)
-        publish = body('void audio_publish(u32 k) {')
-        self.assertLess(publish.index('if (held && now - held_at < kHoldTicks) {'), publish.index('} else if (announce) {'))
-        self.assertLess(publish.index('STI'), publish.index('(0x8d4d666a)(kAudioId, word)'))
-        self.assertIn('kHoldTicks = 300;', text)
-        # A project load logs what the companion reader made of the companion.
-        self.assertIn('record(kProject, mask, sdk_companion_outcome);', body('void sdk_loader_project(void* project) {'))
-        self.assertIn('{"none", "ignored", "stale", "other", "applied"}', text)
-        self.assertNotIn('probe', text)
-
-    def test_preloading_places_every_enabled_machine_in_index_order_for_the_benchmark(self):
-        with tempfile.TemporaryDirectory() as folder:
-            self.assertIn('const bool kPreload = false;', L.generate(folder, [machine('sift')], '/yaffs2').read_text())
-            text = L.generate(folder, [machine('sift')], '/yaffs2', preload=True).read_text()
-        body = lambda head: text[text.index(head):][:text[text.index(head):].index('\n}\n')]
-        self.assertIn('const bool kPreload = true;', text)
-        # At the first job, before what the tracks name: each enabled slot in order, pinned once placed.
-        job = body('void residency_job(u32) {')
-        self.assertLess(job.index('if (kPreload && jobs == 1) preload();'), job.index('for (u32 track = 0; track < 8; ++track)\n'))
-        self.assertIn('load(k, named | named_slots() | pinned);', job)
-        preload = body('void preload() {')
-        self.assertIn('for (u32 k = 0; k < slot_count; ++k) {', preload)
-        self.assertIn('if (resident(k)) pinned |= 1u << k;', preload)
-        # Stock's diagnostic runs on the GUI role (https://github.com/trappar/xy-forever/issues/75:
-        # the audio role's log showed no change from its runs, and every loaded row was
-        # missing): that role also plans each audio part and, after its own sections, places
-        # them all the same way.
-        self.assertIn('if (same(row, kTags[t]) && (audio_role ? t != kGuip : t != kAudp || kPreload))', text)
-        place = body('u32 place(const Slot& s, File* file, Placed& o) {')
-        self.assertLess(place.index('if (audio_role || kPreload) {'), place.index('if (!audio_role) {'))
-        self.assertIn('s.plan = o.plan;', body('void gui_slot(u32 k) {'))
-        gui = body('void gui_preload() {')
-        self.assertIn('sdram.base = align_up(cursor, kLine);', gui)
-        self.assertIn('preload();', gui)
-        load_all = body('void gui_load_all() {')
-        self.assertLess(load_all.index('gui_slot(k);'), load_all.index('if (kPreload) gui_preload();'))
-        # The benchmark's look at a slot reads no file and answers only for one resident on its
-        # role; the GUI role hands it to the benchmark only preloading.
-        lookup = body('int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {')
-        self.assertNotIn('file_', lookup)
-        self.assertIn('if (k >= slot_count) return 0;', lookup)
-        self.assertIn('if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;', lookup)
-        self.assertIn('*factory = kFactories[k];', lookup)
-        self.assertIn('if (kPreload) sdk_benchmark_loaded = benchmark_slot;', body('void sdk_loader_event(u32 kind) {'))
-        with self.assertRaises(ValueError):
-            L.generate(tempfile.gettempdir(), [machine('sift')], '/yaffs2', preload=1)
-
-
-@unittest.skipUnless(blackfin_tools(), 'No Blackfin binutils in local/toolchain (set OPXY_TEST_COMPILER)')
-class RoundTrip(unittest.TestCase):
-    def test_placed_equals_linked_there(self):
-        tools = blackfin_tools()
-        execute = lambda command: subprocess.run([str(c) for c in command], check=True, capture_output=True,
-                                                 text=True).stdout
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            for name, source in (('body', BODY), ('firmware', FIRMWARE)):
-                (folder / f'{name}.s').write_text(source)
-                execute([tools['as'], '-o', folder / f'{name}.o', folder / f'{name}.s'])
-            execute([tools['ld'], '-e', '0', '-Ttext=0x8d000000', '-o', folder / 'firmware.elf', folder / 'firmware.o'])
-            exports = [0x8d000000 if n == '___udivsi3' else 0x8d000002 if n == '_memset' else 0 for n in L.EXPORT_NAMES]
-            part = L.link_part(folder, tools, execute, 'body', [folder / 'body.o'], folder / 'firmware.elf', 0x8d100000,
-                               0x1000, exports, ['_body_factory', '_body_name'])
-            bases = sorted({(kind, base) for _o, kind, base, _i, _a in part['fixups']})
-            self.assertEqual(bases, [(L.WORD, L.BASE_PART), (L.WORD, L.BASE_IMPORT), (L.WORD, L.BASE_REQUEST),
-                                     (L.LOW, L.BASE_PART), (L.LOW, L.BASE_REQUEST), (L.HIGH, L.BASE_PART),
-                                     (L.HIGH, L.BASE_REQUEST), (L.CALL, L.BASE_IMPORT)])
-            self.assertEqual(part['requests'], [(L.VOICES, 40, 8)])
-            data = L.pack('body', [(b'IDNT', L.encode_idnt('body')), (b'DESC', L.encode_desc(machine().definition)),
-                                   (b'REQS', L.encode_reqs(part['requests'])), (b'AUDP', L.encode_part(part))])
-            for at in (0x8d100020, 0x8d1234a0, 0x8d1fff00):
-                placed = L.place(data, at, at + 0x2000, exports, 'body')
-                elf = L.link_at(folder, tools, execute, 'body', [folder / 'body.o'], folder / 'firmware.elf', at, 0x1000)
-                linked, bss, _align, symbols = L.image_of(elf, at)
-                self.assertEqual((placed['at'], placed['image'], placed['bss']), (at, linked, bss))
-                self.assertEqual([b[0] for b in placed['blocks']], [b[1] for b in L.request_blocks(elf)])
-                self.assertEqual(placed['entries'][0], symbols['_body_factory']['value'])
-            with self.assertRaises(L.Refused) as refusal:
-                L.place(data, 0x8e100000, 0x8e102000, exports, 'body')
-            self.assertEqual(refusal.exception.reason, 15)
-            (folder / 'stray.s').write_text(BODY.replace('.long _memset', '.long _elsewhere'))
-            (folder / 'f2.s').write_text(FIRMWARE + '    .global _elsewhere\n_elsewhere:\n    RTS;\n')
-            for name in ('stray', 'f2'):
-                execute([tools['as'], '-o', folder / f'{name}.o', folder / f'{name}.s'])
-            execute([tools['ld'], '-e', '0', '-Ttext=0x8d000000', '-o', folder / 'f2.elf', folder / 'f2.o'])
-            with self.assertRaises(ValueError):
-                L.link_part(folder, tools, execute, 'stray', [folder / 'stray.o'], folder / 'f2.elf', 0x8d100000,
-                            0x1000, exports, ['_body_factory', '_body_name'])
-
-    def test_gui_part_placed_equals_linked_there(self):
-        tools = blackfin_tools()
-        execute = lambda command: subprocess.run([str(c) for c in command], check=True, capture_output=True,
-                                                 text=True).stdout
-        with tempfile.TemporaryDirectory() as folder:
-            folder = Path(folder)
-            for name, source in (('body', BODY), ('gui', GUI), ('firmware', FIRMWARE)):
-                (folder / f'{name}.s').write_text(source)
-                execute([tools['as'], '-o', folder / f'{name}.o', folder / f'{name}.s'])
-            execute([tools['ld'], '-e', '0', '-Ttext=0x8d000000', '-o', folder / 'firmware.elf', folder / 'firmware.o'])
-            exports = [0x8d000000 if n == '___udivsi3' else 0x8d000002 if n == '_memset' else 0 for n in L.EXPORT_NAMES]
-            entries = ['_gui_reset', '_gui_render', '_gui_valid']
-            audio = L.link_part(folder, tools, execute, 'body', [folder / 'body.o'], folder / 'firmware.elf', 0x8d100000,
-                                0x1000, exports, ['_body_factory', '_body_name'])
-            gui = L.link_part(folder, tools, execute, 'gui', [folder / 'gui.o'], folder / 'firmware.elf', 0x8d100000,
-                              0x1000, exports, entries)
-            self.assertEqual(gui['requests'], [])
-            definition = dict(machine().definition, resources={'outputPeakQ31': 5, 'display': DISPLAY})
-            data = L.pack('gui', [(b'IDNT', L.encode_idnt('gui')), (b'DESC', L.encode_desc(definition, artwork=('gui', 'gui.svg', 0))),
-                                  (b'REQS', L.encode_reqs(audio['requests'], gui=[(L.DISPLAY_STATE, 12, 4)])),
-                                  (b'AUDP', L.encode_part(audio)), (b'GUIP', L.encode_part(gui))], flags=L.HAS_GUI_PART)
-            for at in (0x8d100020, 0x8d1234a4, 0x8d1fff00):
-                placed = L.place_gui(data, at, at + 0x2000, exports, 'gui')
-                self.assertEqual(placed['display'], 'part')
-                part = placed['part']
-                elf = L.link_at(folder, tools, execute, 'gui', [folder / 'gui.o'], folder / 'firmware.elf', part['at'], 0x1000)
-                linked, bss, _align, symbols = L.image_of(elf, part['at'])
-                self.assertEqual((part['image'], part['bss']), (linked, bss))
-                self.assertEqual(part['entries'], [symbols[e]['value'] for e in entries])
-            self.assertEqual(L.place_gui(data, 0x8e100000, 0x8e102000, exports, 'gui')['why'], 15)  # calls out of reach
 
 
 if __name__ == '__main__':

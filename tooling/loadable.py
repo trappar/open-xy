@@ -95,9 +95,8 @@ SLOTS = 32  # the telemetry word names a slot in five bits
 INDEX_BYTES = 4096  # the device reads at most this much of the index
 ID = re.compile(r'[a-z][a-z0-9_]{0,14}')
 LINE = 32  # cache line: every part starts on one
+VENEER_BYTES = 10  # P2.H = target; P2.L = target; JUMP (P2): a call out of a part's reach (loadable.cpp.in fix)
 SLACK = 64  # per object: section alignment the link may add
-AREA_SYMBOLS = ('--defsym=sdk_loadable_area_start=__extensions_module_end',
-                '--defsym=sdk_loadable_area_end=__extensions_reserved_end')
 MAX_FIXUPS = 16384
 MAX_ALIGN = 4096
 DELTA = 0x12340  # the second link's distance: changes both halves of every address
@@ -239,44 +238,20 @@ def folder_of(root):
     return f'{root}/{FOLDER}'
 
 
-def placement_offset(id, align, period):
-    """Where a machine's audio part starts modulo `period` (--loadable-period; loadable.cpp.in
-    spread): from its ID alone (FNV-1a), on a cache line and its alignment, so the cache sets
-    its code takes don't depend on the parts placed before it, and different machines'
-    usually differ. 0 without a period."""
-    if not period:
-        return 0
-    h = 0x811c9dc5
-    for b in id.encode('ascii')[:16]:
-        h = ((h ^ b) * 0x01000193) & 0xffffffff
-    return h % (period // LINE) * LINE & ~(align - 1)
-
-
-def check_period(period):
-    require(type(period) is int and (period == 0 or MAX_ALIGN <= period <= 65536 and period & (period - 1) == 0),
-            'The loadable period must be 0 or a power of two from 4096 to 65536 bytes')
-
-
-def generate(directory, machines, root, area_limit=0, preload=False, period=0):
+def generate(directory, machines, root, preload=False):
     """loadable.cpp: the runtime (index, slots, loader, export table, the generic page and
     the searched tables). It holds nothing per loadable machine on either role; it is
     sized only by the number of built-in machines, whose table rows it copies
-    (machine_tables.cpp builds them from their records). A nonzero
-    `area_limit` (bytes; a development build's --loadable-area) caps the audio role's
-    arena, so a test can need more room than there is. `preload` (--loadable-preload) has
-    the audio role's first load job place every enabled machine in the index's order and
-    keep it placed, so a profiling build measures loaded machines at a layout machines.txt
-    decides. A nonzero `period` (--loadable-period) starts each part at its ID's
-    placement_offset modulo `period`."""
-    require(type(area_limit) is int and 0 <= area_limit < 1 << 31, 'The loadable area limit must be a byte count')
+    (machine_tables.cpp builds them from their records). `preload` (--loadable-preload)
+    has the GUI role place every enabled machine's audio part as well, for the benchmark,
+    which runs there."""
     require(type(preload) is bool, 'Preload must be a boolean')
-    check_period(period)
     folder = folder_of(root)
     declarations = [f'void sdk_export_{k}() __asm__("{name}");' for k, name in enumerate(EXPORT_NAMES)]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
-                  STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1, AREA_LIMIT=area_limit,
-                  PRELOAD='true' if preload else 'false', PERIOD=period,
+                  STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1,
+                  PRELOAD='true' if preload else 'false',
                   ASSET=GENERIC_ASSET, MESSAGES=', '.join('"' + MESSAGES.get(r, 'did not load') + '"' for r in range(32)),
                   DISPLAY_REASONS=', '.join('"' + DISPLAY_REASONS.get(r, str(r)) + '"' for r in range(32)),
                   EXPORTS=', '.join(f'reinterpret_cast<const void*>(&sdk_export_{k})' for k in range(len(EXPORT_NAMES))))
@@ -800,125 +775,13 @@ def checked(data, at, end, line_id, crc_checked=True, copy_room=True):
 
 def place(data, at, end, exports, line_id):
     """The reference loader, audio role: the file's audio part placed at the first address
-    from `at` aligned to part_plan's alignment, its request blocks after it, all below `end`
-    (the device streams the file, so no copy of it takes room). Returns at, image, bss,
-    blocks [(address, bytes, purpose)], entries (addresses), end (of the placement), name,
-    record_flag. Raises Refused."""
+    from `at` aligned as it and its blocks ask, its request blocks after it, then its veneers,
+    all below `end`. Returns at, image, bss, blocks [(address, bytes, purpose)], entries
+    (addresses), end (of the blocks), veneers, name, record_flag. Raises Refused."""
     f = checked(data, at, end, line_id, copy_room=False)
     blocks = [(p, n, a) for role, p, n, a in f['requests'] if role == ROLE_AUDIO]
-    align, size = part_plan(f['sections'][b'AUDP'], blocks)
-    start = -(-at // align) * align
-    if start + size > end:
-        raise Refused(17)
-    placed = place_part(f['sections'][b'AUDP'], start, end, exports, blocks, f['stock_os'], len(ENTRIES))
+    placed = place_part(f['sections'][b'AUDP'], at, end, exports, blocks, f['stock_os'], len(ENTRIES))
     return dict(placed, name=f['name'], record_flag=DESC_HEAD.unpack_from(f['desc'])[0])
-
-
-def part_plan(part, blocks):
-    """The audio role's room for a part and its blocks [(purpose, bytes, alignment)]
-    (loadable.cpp.in plan_part, from the file's prefix at boot): the alignment of its start,
-    the largest asked for, so the layout is the same wherever the arena puts it, and the
-    bytes from that start to the end of the last block. Raises Refused(13)."""
-    if len(part) < PART.size:
-        raise Refused(13)
-    image_bytes, bss, align = PART.unpack_from(part)[:3]
-    cursor = image_bytes + bss
-    for _purpose, bytes_, alignment in blocks:
-        align = max(align, alignment)
-        cursor = -(-cursor // alignment) * alignment + bytes_
-    return align, cursor
-
-
-class Arena:
-    """The audio role's arena (loadable.cpp.in reserve, release, free_bytes): blocks
-    [at, end, owner] by address in [base, end); its free space is the gaps between them,
-    so a released block merges with its free neighbours. First fit, at most `capacity`
-    blocks; with a `period`, a block starts at its `offset` modulo it."""
-
-    def __init__(self, base, end, capacity=SLOTS, period=0):
-        self.base, self.end, self.capacity, self.period, self.blocks = base, end, capacity, period, []
-
-    def copy(self):
-        other = Arena(self.base, self.end, self.capacity, self.period)
-        other.blocks = list(self.blocks)
-        return other
-
-    def gaps(self):
-        start = self.base
-        for at, end, _owner in self.blocks + [(self.end, self.end, None)]:
-            yield start, at
-            start = end
-
-    def reserve(self, size, align, owner, offset=0):
-        if len(self.blocks) == self.capacity:
-            return None
-        for i, (start, limit) in enumerate(self.gaps()):
-            at = start + (offset - start) % self.period if self.period else -(-start // align) * align
-            if at + size <= limit:
-                self.blocks.insert(i, (at, at + size, owner))
-                return at
-        return None
-
-    def release(self, at):
-        self.blocks = [b for b in self.blocks if b[0] != at]
-
-    def free(self):
-        """(free bytes, largest gap)."""
-        gaps = [limit - start for start, limit in self.gaps()]
-        return sum(gaps), max(gaps)
-
-
-class Residency:
-    """The residency job's decisions (loadable.cpp.in residency_job), for a host-side
-    simulation: `plans` [(id, bytes, alignment)] by slot, in `arena`. Each job takes the
-    slot each of tracks 0-7 names (or None) and returns its events: ('release', slot),
-    ('load', slot, address) and ('failed', slot, reason). A named slot not resident loads
-    (a failed one again only for 17); when the arena has no room, the resident slots no
-    track names are released least recently used first (a track naming a slot or a render
-    of it is a use), but only if that makes room; else 17 and nothing is released.
-    `refuse` {slot: reason} makes a load fail after its room was found, as a bad file does."""
-
-    def __init__(self, arena, plans, refuse=None):
-        self.arena, self.plans, self.refuse = arena, plans, refuse or {}
-        self.at, self.used, self.reason = {}, {}, {}
-
-    def render(self, slot, now):
-        self.used[slot] = now
-
-    def victims(self, named, size, align, offset=0):
-        trial, order = self.arena.copy(), []
-        while trial.reserve(size, align, None, offset) is None:
-            candidates = [k for k in self.at if k not in named and k not in order]
-            if not candidates:
-                return None
-            order.append(min(candidates, key=lambda k: (self.used.get(k, 0), k)))
-            trial.release(self.at[order[-1]])
-        return order
-
-    def job(self, tracks, now):
-        events, named = [], {k for k in tracks if k is not None}
-        for k in named:
-            self.used[k] = now
-        for k in tracks:
-            if k is None or k in self.at or self.reason.get(k, 0) not in (0, 17):
-                continue
-            id, size, align = self.plans[k]
-            offset = placement_offset(id, align, self.arena.period)
-            order = self.victims(named, size, align, offset)
-            for v in order or ():
-                self.arena.release(self.at.pop(v))
-                events.append(('release', v))
-            at = self.arena.reserve(size, align, k, offset) if order is not None else None
-            reason = 17 if at is None else self.refuse.get(k, 0)
-            if reason and at is not None:
-                self.arena.release(at)
-            if reason:
-                events.append(('failed', k, reason))
-            else:
-                self.at[k] = at
-                events.append(('load', k, at))
-            self.reason[k] = reason
-        return events
 
 
 def place_gui(data, at, end, exports, line_id):
@@ -982,15 +845,20 @@ def place_part(part, at, limit, exports, blocks, stock_os, entries_needed):
     imports = struct.unpack_from(f'<{import_count}I', part, imports_at)
     if any(i >= len(exports) for i in imports):
         raise Refused(16)
+    align = max([align] + [a for _p, _n, a in blocks])
     start = -(-at // align) * align
     cursor, placed = start + image_bytes + bss, []
     for purpose, bytes_, alignment in blocks:
         address = -(-cursor // alignment) * alignment
         placed.append((address, bytes_, purpose))
         cursor = address + bytes_
-    if cursor > limit:
+    calls_out = sum(1 for k in range(fixup_count)
+                    if FIXUP.unpack_from(part, fixups_at + k * fixup_bytes)[1:3] in ((CALL, BASE_IMPORT), (CALL, BASE_ABSOLUTE)))
+    veneer_at = -(-cursor // 4) * 4
+    if veneer_at + VENEER_BYTES * calls_out > limit:
         raise Refused(17)
     image = bytearray(part[images_at:images_at + image_bytes])
+    veneers = bytearray()
     for k in range(fixup_count):
         offset, kind_, base, index, addend = FIXUP.unpack_from(part, fixups_at + k * fixup_bytes)
         width = 4 if kind_ in (WORD, CALL) else 2
@@ -1017,8 +885,14 @@ def place_part(part, at, limit, exports, blocks, stock_os, entries_needed):
             if struct.unpack_from('<H', image, offset)[0] & 0xff00 not in (0xe200, 0xe300):
                 raise Refused(14)
             if not encode_call(image, offset, start, value):
-                raise Refused(15)
-    return dict(at=start, image=bytes(image), bss=bss, blocks=placed, entries=[start + e for e in entries], end=cursor)
+                if base not in (BASE_IMPORT, BASE_ABSOLUTE):
+                    raise Refused(15)
+                # Beyond a call's reach from where the heap put the part: through a veneer.
+                here = veneer_at + len(veneers)
+                veneers += struct.pack('<5H', 0xe14a, value >> 16, 0xe10a, value & 0xffff, 0x0052)
+                encode_call(image, offset, start, here)
+    return dict(at=start, image=bytes(image), bss=bss, blocks=placed, entries=[start + e for e in entries], end=cursor,
+                veneers=bytes(veneers))
 
 
 NUMBER = re.compile(rb'[0-9]{1,3}')

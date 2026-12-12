@@ -1,32 +1,26 @@
 // Loadable synths, standard version 3 (docs/loadable-standard.md, docs/loadable.md):
-// the runtime. It holds no per-machine code or data for the audio role. At the audio
-// role's synth initializer (boot, after the built-in engines register, never the audio
-// path) it reads the index <folder>/machines.txt (lines "<id> <engine> <page> on|off")
-// and, for each enabled line in order, takes a generic slot, reads the prefix of
-// <folder>/<id>.xymod (header, section table, the sections it uses, the audio part's
-// header), checks it and registers the engine through the stock registrar with a record
-// built from the file (name, record flag) and the index (engine and page numbers), whose
-// factory is the slot's. Nothing is placed then. A machine loads on demand (https://github.com/trappar/xy-forever/issues/69): the
-// hook on stock's track-engine setter posts a job to stock's bg_worker, which places
-// every machine a track names that is not resident yet (the file streamed: the code
-// read straight into its place, the whole file's CRC checked on the way), releasing
-// unused machines, least recently used first, when the area has no room; a machine no
-// release makes room for fails with reason 17. Stock only ever holds the runtime's voice
-// proxies, so a released part is never called. A file that fails, or an off line (never
-// read), registers a silent record with the line's numbers, so a project using it opens
-// with that track silent and keeps it. The audio role writes <folder>/loader-audio.log
-// and reports each slot's counts to the GUI in one telemetry word.
+// the runtime. It holds no per-machine code or data. At the audio role's synth initializer
+// (boot, after the built-in engines register, never the audio path) it reads the index
+// <folder>/machines.txt (lines "<id> <engine> <page> on|off") and, for each enabled line
+// in order, takes a generic slot, reads <folder>/<id>.xymod whole into a temporary block of
+// stock's application heap, checks it (its whole CRC included), places its audio part in a
+// heap block of its own (fix-ups applied, caches synced) and registers the engine through
+// the stock registrar with a record built from the file (name, record flag) and the index
+// (engine and page numbers), whose factory is the slot's. Every machine stays loaded until
+// restart (trappar/open-xy#23). A file that fails, the heap refusing it included (17), or
+// an off line (never read), gives back what it took and registers a silent record with the
+// line's numbers, so a project using it opens with that track silent and keeps it. The audio
+// role writes <folder>/loader-audio.log.
 //
-// The GUI role, at its screen initializer, reads the same index and of each enabled file
-// the header and the sections it uses (checked as the audio role checks them, but the CRC), keeps the file's descriptor (DESC) in its own copy
-// of the area, and registers in the same slot the record (parameter names from DESC), the
-// generic page (content/display/@ASSET@: name, status, parameters) and the slot's rows in
-// the synth control, LFO and project companion tables, which the runtime owns. Nothing per
-// machine is built into the base on either role. A machine that did not load, on either
-// role, keeps its numbers and shows "<id>: <reason>" on its page; the GUI writes
-// <folder>/loader.log. In a build with --loadable-preload (kPreload), the GUI role also
-// places every enabled file's audio part after its own sections, for the benchmark: stock's
-// diagnostic (command 0xc8) runs on the GUI role, which renders the voices it measures.
+// The GUI role, at its screen initializer, reads the same index and files the same way,
+// keeps each file's descriptor (DESC) and GUI part in its own heap blocks, and registers in
+// the same slot the record (parameter names from DESC), the part page or the generic page
+// (content/display/@ASSET@: name, status, parameters) and the slot's rows in the synth
+// control, LFO and project companion tables, which the runtime owns. A machine that did not
+// load, on either role, keeps its numbers and shows "<id>: <reason>" on its page; the GUI
+// writes <folder>/loader.log. In a build with --loadable-preload (kPreload), the GUI role
+// also places every enabled file's audio part, for the benchmark: stock's diagnostic
+// (command 0xc8) runs on the GUI role, which renders the voices it measures.
 #include <opxy/audio.hpp>
 #include "registration.hpp"
 #include "screen.hpp"
@@ -57,11 +51,6 @@ int sdk_loader_owned(u32 page) __asm__("sdk_loader_owned");
 int sdk_loader_installed(const void* name) __asm__("sdk_loader_installed");
 u32 sdk_voice_ticks() __asm__("sdk_voice_ticks");
 u32 sdk_screen_activation(u32 page, u32 track) __asm__("sdk_screen_activation");
-void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) __asm__("sdk_loader_engine");
-// The loadable area: the rest of the module region, from the module's end to the relocated
-// stock tables (both linkers define the bounds).
-extern unsigned char sdk_loadable_area_start[] __asm__("sdk_loadable_area_start");
-extern unsigned char sdk_loadable_area_end[] __asm__("sdk_loadable_area_end");
 @DECLARATIONS@
 }
 
@@ -124,210 +113,74 @@ const void* const kExports[] = {@EXPORTS@};
 const u32 kExportCount = sizeof kExports / sizeof kExports[0];
 const u32 kSlots = @SLOTS@, kIndexBytes = @INDEX_BYTES@, kSeen = 512, kLine = 32, kMaxFixups = 16384;
 
+// A placed part: where it is, its entries (addresses), its blocks' addresses and purposes.
+struct Part { u32 at, end, imports, fixups, entries[4], block_at[4], purposes[4], blocks; };
 // One generic slot: the same for any machine.
-struct Counts { u32 factory, render, start, peak; };
-// Where a slot's audio part goes (audio role), from its file's prefix at boot: the file's
-// size and CRC (a load checks both again), the audio part's pieces (file offsets) and
-// counts, and the placement's layout from a start aligned to `align`: the part's image
-// and bss, then its request blocks (offsets block_at), `bytes` in all.
-struct Plan {
-    u32 crc, size, stock_os, images_at, image, bss, imports_at, imports, fixups_at, fixups, fixup_bytes;
-    u32 align, bytes, entries[2], blocks, block_at[4], block_bytes[4];
-};
+const u32 kTaken = 4;  // heap blocks a slot may hold (GUI role: descriptor, GUI part, renderer, audio part)
 struct Slot {
     Record record;                 // built from the file and the index
     char id[16], name[16];
     u32 engine, page, line, reason, registered, imports, fixups, off, bytes;  // bytes: the file's
-    u32 at, end;                   // the placement while resident (GUI role: the descriptor's and part's)
-    Factory factory;               // the part's entry 0 while resident (audio role)
-    u32 generation;                // counts releases: an object of an older placement is never called
-    u32 used;                      // ticks of the last use: a track named it or it rendered
-    u32 loads;
-    Plan plan;
-    Counts counts;
+    u32 crc;                       // the file's CRC-32
+    Factory factory;               // the audio part's entry 0 once activated, else null (silent)
+    Part audio;                    // the audio part as placed (audio role; GUI role preloading)
+    u32 taken, heap;               // the heap blocks it holds, and their bytes
+    void* blocks[kTaken];
+    u32 block_bytes[kTaken];
 };
 Slot slots[kSlots];
 u32 slot_count;
-// A slot's parameter names on the audio role, from its descriptor at boot, so no stock
-// caller holds a string inside a part that may be released.
+// A slot's parameter names on the audio role, from its descriptor at boot.
 char labels[kSlots][8][16];
-u32 cursor;  // the area's next free byte (GUI role; the audio role reads each prefix above it)
-u32 area_base() { return (value(reinterpret_cast<const char*>(sdk_loadable_area_start)) + kLine - 1) & ~(kLine - 1); }
-u32 area_end() { return value(reinterpret_cast<const char*>(sdk_loadable_area_end)) & ~(kLine - 1); }
 
-// The audio role's counts for the GUI's log, in one word of stock's telemetry table
-// (080376e4, one on each board): the audio board's setter (8d4d666a) marks a changed
-// word, and stock sends it to the GUI's table (message 0xb4). Id 25, which stock neither
-// writes nor reads; tag 0xb. Bits: 31-28 tag, 27-23 slot, 22-18 reason (0 loaded or not
-// loaded yet), 17-15 factory calls, 14-12 renders, 11-10 starts, 9-5 the output peak's bit
-// length (of the renders proxy_render samples); each count saturates. A slot's word goes
-// out when it changed; every kTurnTicks (about 100 ms) with nothing new, the next slot's
-// again, so the GUI sees each in turn.
-// A reason change (a load job's result: a failure, or a failure cleared) goes out at once,
-// whatever was sent last, and holds the word for kHoldTicks (about 100 ms, several GUI
-// frames): until then other slots' count changes wait (their sent[] stays, so they go out
-// after), so none replaces it before the GUI's frame catches it. A second reason change in
-// the same job waits in `announce` for the next call after the hold.
-const u32 kTelemetry = 0x080376e4, kAudioId = 25, kAudioTag = 0xbu << 28, kHoldTicks = 300;
-const u32 kTurnTicks = 300;
+// The audio role's result per slot for the GUI, in one word of stock's telemetry table
+// (080376e4, one on each board): the audio board's setter (8d4d666a) marks a changed word,
+// and stock sends it to the GUI's table (message 0xb4). Id 25, which stock neither writes
+// nor reads; tag 0xb. Bits: 31-28 tag, 27-23 slot, 22-18 reason (0 loaded). The table holds
+// one word, so the GUI sees the last slot's. (Interim: the agreement exchange replaces it.)
+const u32 kTelemetry = 0x080376e4, kAudioId = 25, kAudioTag = 0xbu << 28;
 bool audio_role;
-// --loadable-preload (a development build, for the benchmark): every enabled slot is placed,
-// in the index's order, and pinned, never released: on the audio role at its first load job,
-// before what the tracks name; on the GUI role, where the benchmark runs, at its screen
-// initializer after its own sections (gui_preload). Each arena's layout follows machines.txt
-// (first fit from an empty arena).
+// --loadable-preload (a development build, for the benchmark): the GUI role, where the
+// benchmark runs, places every enabled machine's audio part too, at its screen initializer.
 const bool kPreload = @PRELOAD@;
-u32 audio_inits, audio_sent, audio_turn, turned_at, sent[kSlots];
-u32 announce, held_at, held;  // slots whose reason changed and not yet sent; the hold
+u32 audio_inits;
 u32 most(u32 v, u32 limit) { return v < limit ? v : limit; }
-u32 bit_length(u32 v) {
-    u32 n = 0;
-    for (; v; v >>= 1) ++n;
-    return n;
-}
-u32 audio_word(u32 k) {
-    const Slot& s = slots[k];
-    return kAudioTag | k << 23 | (s.reason & 31) << 18 | most(s.counts.factory, 7) << 15 |
-           most(s.counts.render, 7) << 12 | most(s.counts.start, 3) << 10 | most(bit_length(s.counts.peak), 31) << 5;
-}
-// Called by the job (bg_worker) and by the audio thread's proxies, which can interrupt it:
-// the choice of word is made with interrupts off, stock's setter called after.
+u32 audio_word(u32 k) { return kAudioTag | k << 23 | (slots[k].reason & 31) << 18; }
 void audio_publish(u32 k) {
-    if (!audio_role || !slot_count) return;
-    const u32 now = sdk_voice_ticks();
-    u32 mask, word = 0;
-    asm volatile("CLI %0;" : "=d"(mask) : : "memory");
-    if (held && now - held_at < kHoldTicks) {
-    } else if (announce) {
-        held = 1;
-        held_at = now;
-        for (k = 0; !(announce >> k & 1); ++k) {
-        }
-        announce &= ~(1u << k);
-        word = sent[k] = audio_sent = audio_word(k);
-    } else {
-        held = 0;
-        bool go = audio_word(k) != sent[k];
-        if (!go && now - turned_at >= kTurnTicks) {
-            turned_at = now;
-            k = audio_turn = (audio_turn + 1) % slot_count;
-            go = true;
-        }
-        if (go) {
-            const u32 w = sent[k] = audio_word(k);
-            if (w != audio_sent) word = audio_sent = w;
-        }
-    }
-    asm volatile("STI %0;" : : "d"(mask) : "memory");
-    if (word) stock<u32(u32, u32)>(0x8d4d666a)(kAudioId, word);
-}
-// A slot's reason changed: its word goes out before any other (above).
-void audio_announce(u32 k) {
-    u32 mask;
-    asm volatile("CLI %0;" : "=d"(mask) : : "memory");
-    announce |= 1u << k;
-    asm volatile("STI %0;" : : "d"(mask) : "memory");
-    audio_publish(k);
+    if (audio_role && k < slot_count) stock<u32(u32, u32)>(0x8d4d666a)(kAudioId, audio_word(k));
 }
 typedef int (*Render)(void*, opxy::i32*, const opxy::i32*);
 typedef int (*Method)(void*, u32, u32);
 template <class F> F function(const void* entry) { return reinterpret_cast<F>(const_cast<void*>(entry)); }
-const void* const* methods(void* object) { return *static_cast<const void* const* const*>(object); }
 
-// What stock holds for a slot's voice index: the runtime's proxy, never the part's own
-// object. Stock keeps one object per voice index (0-255) and asks the factory for it again
-// before each note there (abi-1.2.1.md, synth voices), so one proxy per index. A proxy
-// calls the object's own method (its three register arguments passed on; every voice
-// method takes at most three) only while the object's placement is still its slot's (the
-// generation), else acts as the silent object: render writes zeros, as many as the object
-// last asked for at its stereo method. So a released part is never called, whatever stock
-// still holds, and a note that started before its machine loaded stays silent until the
-// next note. A proxy keeps the silent object's size: stock may own its other words.
-struct Proxy { const void* const* vtable; u32 unused[2]; };
-struct Target { void* object; u32 slot, generation, stereo; };
-Proxy proxies[256];
-Target targets[256];
-u32 index_of(void* self) { return static_cast<u32>(static_cast<Proxy*>(self) - proxies) & 255; }
-void* live(u32 i) {
-    const Target& t = targets[i];
-    return t.object && t.slot < kSlots && slots[t.slot].generation == t.generation ? t.object : nullptr;
+// A slot's factory (audio role). An activated slot gives the part's own voice objects, as a
+// built-in synth's factory does: nothing is ever released, so stock never holds an object
+// whose memory goes away. A slot that is not active (refused, turned off, or not agreed yet)
+// gives the silent object for the voice index: render writes zeros, every other method does
+// nothing. Stock keeps one object per voice index (0-255) and asks the factory again before
+// each note there (abi-1.2.1.md, synth voices), so one silent object per index, of the
+// silent object's size (stock may own its other words).
+struct Silent { const void* const* vtable; u32 unused[2]; };
+Silent silent[256];
+int silent_method(void*, u32, u32) { return 0; }
+int silent_render(void*, opxy::i32* output, const opxy::i32*) {
+    for (u32 n = 0; n < opxy::block_frames; ++n) output[n] = 0;
+    return 0;
 }
-template <u32 M> int forward(void* self, u32 a, u32 b) {
-    void* o = live(index_of(self));
-    return o ? function<Method>(methods(o)[M])(o, a, b) : 0;
-}
-int proxy_stereo(void* self, u32 a, u32 b) {
-    const u32 i = index_of(self);
-    void* o = live(i);
-    if (!o) return static_cast<int>(targets[i].stereo);
-    const int stereo = function<Method>(methods(o)[8])(o, a, b);
-    targets[i].stereo = stereo != 0;
-    return stereo;
-}
-// A render's bookkeeping for the logs and for releasing (the slot's last use, its output
-// peak, the audio role's word) runs on a slot's first kTracked renders, then on one in
-// kSampled: a built-in synth has none of it, and on every render (a scan of the block, a
-// clock read) it cost a loaded one some 350 cycles. The last use stays within some 90 ms of
-// a sounding voice's (one render a block), well inside what releasing compares.
-const u32 kTracked = 8, kSampled = 64;
-int proxy_render(void* self, opxy::i32* output, const opxy::i32* parameters) {
-    const u32 i = index_of(self);
-    void* o = live(i);
-    if (!o) {
-        for (u32 n = 0; n < opxy::block_frames << targets[i].stereo; ++n) output[n] = 0;
-        return 0;
-    }
-    const u32 k = targets[i].slot;
-    const int result = function<Render>(methods(o)[2])(o, output, parameters);
-    Slot& s = slots[k];
-    const u32 renders = ++s.counts.render;
-    if (renders > kTracked && renders % kSampled) return result;
-    s.used = sdk_voice_ticks();
-    u32 peak = s.counts.peak;
-    for (u32 n = 0; n < opxy::block_frames; ++n) {
-        const u32 a = output[n] < 0 ? 0u - static_cast<u32>(output[n]) : static_cast<u32>(output[n]);
-        if (a > peak) peak = a;
-    }
-    s.counts.peak = peak;
-    audio_publish(k);
-    return result;
-}
-int proxy_start(void* self, u32 a, u32 b) {
-    const u32 i = index_of(self);
-    void* o = live(i);
-    if (!o) return 0;
-    ++slots[targets[i].slot].counts.start;
-    audio_publish(targets[i].slot);
-    return function<Method>(methods(o)[4])(o, a, b);
-}
-const void* const proxy_vtable[11] = {
-    reinterpret_cast<const void*>(&forward<0>), reinterpret_cast<const void*>(&forward<1>),
-    reinterpret_cast<const void*>(&proxy_render), reinterpret_cast<const void*>(&forward<3>),
-    reinterpret_cast<const void*>(&proxy_start), reinterpret_cast<const void*>(&forward<5>),
-    reinterpret_cast<const void*>(&forward<6>), reinterpret_cast<const void*>(&forward<7>),
-    reinterpret_cast<const void*>(&proxy_stereo), reinterpret_cast<const void*>(&forward<9>),
+const void* const silent_vtable[11] = {
+    reinterpret_cast<const void*>(&silent_method), reinterpret_cast<const void*>(&silent_method),
+    reinterpret_cast<const void*>(&silent_render), reinterpret_cast<const void*>(&silent_method),
+    reinterpret_cast<const void*>(&silent_method), reinterpret_cast<const void*>(&silent_method),
+    reinterpret_cast<const void*>(&silent_method), reinterpret_cast<const void*>(&silent_method),
+    reinterpret_cast<const void*>(&silent_method), reinterpret_cast<const void*>(&silent_method),
     reinterpret_cast<const void*>(opxy::platform::kVoiceDefaultMethod)
 };
-
-// A slot's factory (audio role): the index's proxy, aimed at the part's object while the
-// slot is resident, else at nothing (silent). The target is cleared first and its object
-// written last, so a method that interrupts the update sees nothing or the new object.
 void* factory_of(u32 k, u32 index) {
-    Slot& s = slots[k];
-    ++s.counts.factory;
-    audio_publish(k);
-    const u32 i = index & 255;
-    Target& t = targets[i];
-    t.object = nullptr;
-    opxy::platform::barrier();
-    t.slot = k;
-    t.generation = s.generation;
-    t.stereo = 0;
-    proxies[i].vtable = proxy_vtable;
-    void* object = s.factory ? s.factory(index) : nullptr;
-    opxy::platform::barrier();
-    t.object = object;
-    return &proxies[i];
+    const Factory f = slots[k].factory;
+    if (f) return f(index);
+    Silent& o = silent[index & 255];
+    o.vtable = silent_vtable;
+    return &o;
 }
 template <u32 K> void* slot_factory(u32 index) { return factory_of(K, index); }
 #define OXL_EIGHT(n) &slot_factory<n>, &slot_factory<n + 1>, &slot_factory<n + 2>, &slot_factory<n + 3>, \
@@ -483,6 +336,45 @@ bool same(const unsigned char* p, const char* tag) { return p[0] == tag[0] && p[
 bool power_of_two(u32 v, u32 low, u32 high) { return v >= low && v <= high && !(v & (v - 1)); }
 u32 align_up(u32 v, u32 a) { return (v + a - 1) & ~(a - 1); }
 
+// ---- Heap residency: each slot's blocks come from stock's application heap ----
+// The bounded allocation sample analysis and heap voices use (voice_heap.hpp): the heap's
+// mutex, then its pool, null on exhaustion instead of stock's fatal error reporter; stock's
+// free gives a block back. Stock creates the heap on its first malloc (8d4d0380); before
+// that its mutex word is 0 and nothing is taken. Each slot keeps what it took (at most
+// kTaken blocks), so a refusal gives back exactly that; an activated slot keeps its blocks
+// until restart. Called only from the roles' initializers, never from an audio callback.
+const u32 kHeap = 0x08036aa4;
+u32 heap_word(u32 at) { return *reinterpret_cast<const volatile u32*>(static_cast<Address>(at)); }
+void* heap_take(u32 bytes) {
+    if (!heap_word(kHeap)) return nullptr;
+    stock<void(u32, opxy::i32)>(0x8c03e6f4)(heap_word(kHeap), -1);
+    void* const block = stock<void*(u32, u32)>(0x8c048788)(heap_word(kHeap + 4), bytes);
+    stock<void(u32, u32, u32, u32)>(0x8c03e9c8)(heap_word(kHeap), 0, 0, 0);
+    return block;
+}
+void heap_give(void* block) { stock<void(void*)>(0x8d4d2910)(block); }
+// A block for slot k of `bytes` at `align` (a power of two): its aligned address, or 0 when
+// the heap refuses (or the slot holds kTaken blocks).
+u32 take(Slot& s, u32 bytes, u32 align) {
+    if (s.taken == kTaken || bytes > (1u << 30)) return 0;
+    void* const block = heap_take(bytes + align - 1);
+    if (!block) return 0;
+    s.block_bytes[s.taken] = bytes + align - 1;
+    s.blocks[s.taken++] = block;
+    s.heap += bytes + align - 1;
+    return align_up(static_cast<u32>(reinterpret_cast<Address>(block)), align);
+}
+// Gives back slot s's newest block; every block it took (give_back).
+void give_last(Slot& s) {
+    --s.taken;
+    heap_give(s.blocks[s.taken]);
+    s.heap -= s.block_bytes[s.taken];
+}
+void give_back(Slot& s) {
+    s.factory = nullptr;
+    while (s.taken) give_last(s);
+}
+
 // ---- The index (tooling/loadable.py parse_index): both roles read it the same way. ----
 // Each valid line's id is kept in `seen` (in the area, below the index's copy) to find
 // duplicates; valid lines, on or off, fill slots in order.
@@ -550,18 +442,24 @@ bool read_index() {
     }
     return index_ok;
 }
+bool parse_lines(unsigned char* p, char (*seen)[16], File* file);
 bool parse_index() {
-    const u32 top = area_end();
-    if (top - area_base() < kIndexBytes + kSeen * 16 + 2 * kLine) return false;
-    unsigned char* p = at_address((top - kIndexBytes - kLine) & ~(kLine - 1));
-    char (*seen)[16] = reinterpret_cast<char (*)[16]>(p - kSeen * 16);
     File* file = file_open(kIndex, "rb");
     if (!file) {
         emit(put(0, "index missing"));
         return false;
     }
-    const u32 n = file_read(p, 1, kIndexBytes + 1, file);
+    // A temporary heap block: the IDs seen so far, then the index's text.
+    void* const scratch = heap_take(kSeen * 16 + kIndexBytes + 4);
+    const bool ok = scratch && parse_lines(static_cast<unsigned char*>(scratch) + kSeen * 16,
+                                           static_cast<char (*)[16]>(scratch), file);
+    if (!scratch) emit(put(0, "index no-room"));
+    else heap_give(scratch);
     file_close(file);
+    return ok;
+}
+bool parse_lines(unsigned char* p, char (*seen)[16], File* file) {
+    const u32 n = file_read(p, 1, kIndexBytes + 1, file);
     if (n > kIndexBytes) {
         index_problem(0, "too long");
         return false;
@@ -594,8 +492,6 @@ const u32 kTagCount = 7, kAudp = 3, kNeed = 4, kGuip = 5, kSums = 6;
 const char* const kCapabilities[] = {"memory.voices", "memory.shared"};
 const u32 kStandardMin = 3, kStandardMax = 3, kCritical = 1u << 16;
 const u32 kDisplayState = 3;  // request purpose
-// A placed part: where it is, its entries (addresses), its blocks' addresses and purposes.
-struct Part { u32 at, end, imports, fixups, entries[4], block_at[4], purposes[4], blocks; };
 // The DESC 1.2 display record (loadable.py DISPLAY): the budget, flags, frame bytes, artwork.
 struct DisplayRecord { u32 bytes, paths, points, nodes, texts, palette, flags, frame; char stem[32], asset[32]; };
 static_assert(sizeof(DisplayRecord) == 96, "DESC display record");
@@ -610,7 +506,7 @@ struct Placed {
     u32 display, state, renderer, renderer_bytes;
     Part gui;
     const DisplayRecord* record;
-    Plan plan;  // the audio role's
+    Part audio;  // the audio role's (and the GUI role's, preloading)
 };
 bool provided(const unsigned char* p, u32 n) {
     for (const char* c : kCapabilities) {
@@ -645,11 +541,17 @@ u32 part_head(const unsigned char* part, u32 part_bytes, u32 entries_needed, Par
     }
     return 0;
 }
+// A call out of the part (to an export or to stock) that its CALL or JUMP.L cannot reach
+// from the heap (+-16 MiB) goes through a veneer the loader writes after the part's blocks:
+// `P2.H = target; P2.L = target; JUMP (P2)`, as the L2 loader's veneers (P2 is free at a
+// call and at a tail jump). kVeneer bytes each; one per such fix-up at most.
+const u32 kVeneer = 10;
+bool needs_veneer(const unsigned char* x) { return x[4] == 4 && (x[5] == 1 || x[5] == 3); }
 // One fix-up record applied to a part placed at `start` (its image at `place`, `image`
 // bytes, then `bss`), with its import table (ordinals, 4 bytes each, already checked) and
-// its blocks: 0, or the reason (14, 15).
+// its blocks; `veneer`: where the next veneer goes. 0, or the reason (14, 15).
 u32 fix(const unsigned char* x, unsigned char* place, u32 start, u32 image, u32 bss, const unsigned char* import_table,
-        u32 imports, const u32* block_at, const u32* block_bytes, u32 blocks, u32 stock_os) {
+        u32 imports, const u32* block_at, const u32* block_bytes, u32 blocks, u32 stock_os, u32& veneer) {
     const u32 offset = get32(x), kind = x[4], base = x[5], index = get16(x + 6), addend = get32(x + 8);
     const u32 width = kind == 1 || kind == 4 ? 4 : 2;
     if (kind < 1 || kind > 4 || offset > image || width > image - offset || (kind != 1 && (offset & 1))) return 14;
@@ -675,7 +577,17 @@ u32 fix(const unsigned char* x, unsigned char* place, u32 start, u32 image, u32 
     } else {
         const u32 first = get16(p) & 0xff00;
         if (first != 0xe200 && first != 0xe300) return 14;
-        const int distance = static_cast<int>(v - (start + offset));
+        int distance = static_cast<int>(v - (start + offset));
+        if ((distance < -(1 << 24) || distance >= (1 << 24)) && needs_veneer(x)) {
+            unsigned char* w = at_address(veneer);
+            put16(w, 0xe14a);
+            put16(w + 2, v >> 16);
+            put16(w + 4, 0xe10a);
+            put16(w + 6, v);
+            put16(w + 8, 0x0052);
+            distance = static_cast<int>(veneer - (start + offset));
+            veneer += kVeneer;
+        }
         if ((distance & 1) || distance < -(1 << 24) || distance >= (1 << 24)) return 15;  // beyond +-16 MiB
         const u32 field = static_cast<u32>(distance >> 1) & 0xffffff;
         put16(p, first | field >> 16);
@@ -684,75 +596,51 @@ u32 fix(const unsigned char* x, unsigned char* place, u32 start, u32 image, u32 
     return 0;
 }
 
-// One part read whole (the GUI role's GUIP) at the first address from `from` aligned as it
-// asks, then its blocks, below `limit`; fix-ups applied, caches synced. 0, or the reason
-// (13-17).
-u32 place_part(const unsigned char* part, u32 part_bytes, u32 from, u32 limit, const u32* block_bytes,
-               const u32* block_align, const u32* purposes, u32 blocks, u32 stock_os, u32 entries_needed, Part& o) {
+// One part (AUDP or GUIP) from the file's copy into a heap block of slot s, aligned as it
+// and its blocks ask, its blocks after it; fix-ups applied, caches synced. 0, or the reason
+// (13-17; 17: the heap refused the block).
+u32 place_part(const unsigned char* part, u32 part_bytes, Slot& s, const u32* block_bytes, const u32* block_align,
+               const u32* purposes, u32 blocks, u32 stock_os, u32 entries_needed, Part& o) {
     PartHead h;
     if (const u32 reason = part_head(part, part_bytes, entries_needed, h)) return reason;
     for (u32 k = 0; k < h.imports; ++k)
         if (get32(part + h.imports_at + 4 * k) >= kExportCount) return 16;
-    // Placement: the part, then its blocks, below the file's copy.
-    const u32 start = align_up(from, h.align);
-    u32 next = start + h.image + h.bss;
-    if (start > limit || next > limit || start < from) return 17;
+    u32 align = h.align, next = h.image + h.bss, block_at[4], calls_out = 0;
     for (u32 k = 0; k < blocks; ++k) {
-        o.block_at[k] = align_up(next, block_align[k]);
-        o.purposes[k] = purposes[k];
-        if (o.block_at[k] > limit || block_bytes[k] > limit - o.block_at[k]) return 17;
-        next = o.block_at[k] + block_bytes[k];
+        if (block_align[k] > align) align = block_align[k];
+        block_at[k] = align_up(next, block_align[k]);
+        next = block_at[k] + block_bytes[k];
+        if (next >= 1u << 30) return 13;
     }
+    for (u32 k = 0; k < h.fixups; ++k) calls_out += needs_veneer(part + h.fixups_at + h.fixup_bytes * k);
+    const u32 veneers = align_up(next, 4);
     stage_end(kCheck);
+    const u32 start = take(s, veneers + kVeneer * calls_out, align);
+    if (!start) return 17;
+    for (u32 k = 0; k < blocks; ++k) {
+        o.block_at[k] = start + block_at[k];
+        o.purposes[k] = purposes[k];
+    }
     unsigned char* place = at_address(start);
     copy(place, part + h.images_at, h.image);
+    clear(start + h.image, start + next);  // bss and blocks start zeroed
+    u32 veneer = start + veneers;
     for (u32 k = 0; k < h.fixups; ++k)
         if (const u32 reason = fix(part + h.fixups_at + h.fixup_bytes * k, place, start, h.image, h.bss, part + h.imports_at,
-                                   h.imports, o.block_at, block_bytes, blocks, stock_os))
+                                   h.imports, o.block_at, block_bytes, blocks, stock_os, veneer))
             return reason;
-    clear(start + h.image, next);  // bss and blocks start zeroed
     stage_end(kPlace);
-    // Only the code needs the caches synced: the bss and blocks are reached only through
-    // the data cache, never fetched or moved by DMA.
+    // Only the code needs the caches synced: the image and the veneers. The bss and blocks
+    // are reached only through the data cache, never fetched or moved by DMA.
     sdk_loader_sync(start, start + h.image);
+    if (veneer > start + veneers) sdk_loader_sync(start + veneers, veneer);
     stage_end(kSync);
     o.at = start;
-    o.end = next;
+    o.end = start + next;
     o.imports = h.imports;
     o.fixups = h.fixups;
     o.blocks = blocks;
     for (u32 k = 0; k < 4; ++k) o.entries[k] = k < h.entries ? start + get32(part + h.entry_table + 4 * k) : 0;
-    return 0;
-}
-
-// The audio role's plan for a part (its header, from the file's prefix) and its audio
-// blocks: 0, or 13. The start is aligned to the largest alignment asked for, so the
-// layout's offsets hold wherever the arena puts it (loadable.py part_plan).
-u32 plan_part(const unsigned char* part, u32 part_bytes, u32 audp_at, const u32* block_bytes, const u32* block_align,
-              u32 blocks, Plan& p) {
-    PartHead h;
-    if (const u32 reason = part_head(part, part_bytes, 2, h)) return reason;
-    p.images_at = audp_at + h.images_at;
-    p.image = h.image;
-    p.bss = h.bss;
-    p.imports_at = audp_at + h.imports_at;
-    p.imports = h.imports;
-    p.fixups_at = audp_at + h.fixups_at;
-    p.fixups = h.fixups;
-    p.fixup_bytes = h.fixup_bytes;
-    p.entries[0] = get32(part + h.entry_table);
-    p.entries[1] = get32(part + h.entry_table + 4);
-    p.align = h.align;
-    u32 next = h.image + h.bss;
-    for (u32 k = 0; k < blocks; ++k) {
-        if (block_align[k] > p.align) p.align = block_align[k];
-        p.block_at[k] = align_up(next, block_align[k]);
-        p.block_bytes[k] = block_bytes[k];
-        next = p.block_at[k] + block_bytes[k];
-        if (next >= 1u << 30) return 13;
-    }
-    p.blocks = blocks;
-    p.bytes = next;
     return 0;
 }
 
@@ -789,45 +677,37 @@ u32 display_record(const unsigned char* d, u32 bytes, const DisplayRecord*& out)
     return 0;
 }
 
-u32 place(const Slot& s, File* file, Placed& o) {
+// The largest file read (the standard's limit).
+const u32 kFileLimit = 4u << 20;
+u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o);
+// One file: read whole into a temporary heap block (its load overhead, given back before
+// the next file), its whole CRC checked, then placed from that copy (place_file). A refused
+// file gives back every block its slot took.
+u32 place(Slot& s, File* file, Placed& o) {
     unsigned char head[64];
     if (file_read(head, 1, 64, file) != 64) return 2;
     const u32 header_bytes = get16(head + 6), size = get32(head + 8);
     if (!same(head, "XYMD") || header_bytes < 64 || header_bytes % 4) return 2;
-    if (size < 64 || size % 4) return 3;
-    file_bytes = size;
-    const u32 end = area_end();
-    if (size > end - cursor || ((end - size) & ~(kLine - 1)) < cursor) return 17;
-    const u32 limit = (end - size) & ~(kLine - 1);
-    unsigned char* f = at_address(limit);  // the file (on the GUI role, its first part), above everything placed
+    if (size < 64 || size % 4 || size > kFileLimit) return 3;
+    file_bytes = prefix_bytes = size;
+    unsigned char* const f = static_cast<unsigned char*>(heap_take(size));
+    if (!f) return 17;
     copy(f, head, 64);
-    {
-        // Each role reads the header, the section table and the file up to the end of the
-        // last section it uses (IDNT, DESC, REQS, NEED, SUMS; the GUI role GUIP, the audio
-        // role, and the GUI role of a preloading build, AUDP's header and entry table), which
-        // the packer writes before the rest of AUDP, META and CONT. Neither checks the whole file's CRC here: the audio role
-        // does at each load, which streams the file (load_part), before its code runs.
-        const u32 rows = get32(f + 56), at = get32(f + 60);
-        if (rows > 16 || at % 4 || at < 64 || at > size || rows * 16 > size - at) return 12;
-        if (file_read(f + 64, 1, at + rows * 16 - 64, file) != at + rows * 16 - 64) return 3;
-        u32 prefix = at + rows * 16;
-        for (u32 k = 0; k < rows; ++k) {
-            const unsigned char* row = f + at + 16 * k;
-            const u32 offset = get32(row + 4), length = get32(row + 8);
-            u32 used = 0;
-            for (u32 t = 0; t < kTagCount; ++t)
-                if (same(row, kTags[t]) && (audio_role ? t != kGuip : t != kAudp || kPreload))
-                    used = t == kAudp ? most(length, kPartHead) : length;
-            if (used && offset <= size && length <= size - offset && offset + used > prefix) prefix = offset + used;
-        }
-        const u32 rest = prefix - (at + rows * 16);
-        if (file_read(f + at + rows * 16, 1, rest, file) != rest) return 3;
-        prefix_bytes = prefix;
-    }
+    unsigned char extra;
+    u32 reason = file_read(f + 64, 1, size - 64, file) != size - 64 || file_read(&extra, 1, 1, file) != 0 ? 3 : 0;
     stage_end(kRead);
-    const u32 crc = get32(f + 12);
+    if (!reason) reason = place_file(s, f, size, o);
+    heap_give(f);
+    if (reason) give_back(s);
+    return reason;
+}
+u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o) {
+    const u32 header_bytes = get16(f + 6), crc = get32(f + 12);
     put16(f + 12, 0);
     put16(f + 14, 0);
+    if (crc32(0, f, size) != crc) return 4;
+    stage_end(kCheck);
+    s.crc = crc;
     if (get16(f + 4) < kStandardMin || get16(f + 4) > kStandardMax) return 5;
     if (get16(f + 16) != kAbiMajor) return 6;
     if (get16(f + 18) > kAbiMinor) return 7;
@@ -859,20 +739,6 @@ u32 place(const Slot& s, File* file, Placed& o) {
     }
     for (u32 t = 0; t < 4; ++t)
         if (!section[t]) return 12;
-    // SUMS: each section read whole must have the CRC listed there (the whole file's is
-    // checked only when the audio role loads it); a file without SUMS gets structural
-    // checks only.
-    if (section[kSums]) {
-        const unsigned char* m = section[kSums];
-        const u32 n = bytes[kSums] >= 4 ? get32(m) : 17;
-        if (n > 16 || 4 + 8 * n > bytes[kSums]) return 12;
-        for (u32 t = 0; t < kTagCount; ++t) {
-            if (t == kAudp || t == kSums || !section[t] || (audio_role && t == kGuip)) continue;
-            u32 j = 0;
-            while (j < n && !same(m + 4 + 8 * j, kTags[t])) ++j;
-            if (j == n || crc32(0, section[t], bytes[t]) != get32(m + 8 + 8 * j)) return 4;
-        }
-    }
     // NEED: every capability the file names must be one this runtime provides.
     if (section[kNeed]) {
         const u32 needs = bytes[kNeed] >= 4 ? get32(section[kNeed]) : 17;
@@ -929,23 +795,20 @@ u32 place(const Slot& s, File* file, Placed& o) {
         block_align[b][blocks[b]] = a;
         purposes[b][blocks[b]++] = purpose;
     }
-    // AUDP: its header and entries only; the part is placed when a track uses it (load_part),
-    // or, preloading, at the first job (audio role) or after the GUI's own sections (gui_preload).
+    // AUDP: the audio part, placed now on the audio role (and, preloading, on the GUI role
+    // for the benchmark).
     if (audio_role || kPreload) {
-        o.plan.crc = crc;
-        o.plan.size = size;
-        o.plan.stock_os = stock_os;
-        if (const u32 reason = plan_part(section[kAudp], bytes[kAudp], static_cast<u32>(section[kAudp] - f),
-                                         block_bytes[0], block_align[0], blocks[0], o.plan))
+        if (const u32 reason = place_part(section[kAudp], bytes[kAudp], s, block_bytes[0], block_align[0], purposes[0],
+                                          blocks[0], stock_os, 2, o.audio))
             return reason;
-        o.imports = o.plan.imports;
-        o.fixups = o.plan.fixups;
+        o.imports = o.audio.imports;
+        o.fixups = o.audio.fixups;
     }
     if (!audio_role) {
-        // The GUI role keeps the descriptor in its own area, then places the GUI part when
-        // it can draw it; any reason not to only means the generic page.
-        const u32 at = align_up(cursor, 4);
-        if (at > limit || bytes[1] > limit - at) return 17;
+        // The GUI role keeps the descriptor, then places the GUI part when it can draw it;
+        // any reason not to only means the generic page.
+        const u32 at = take(s, bytes[1], 4);
+        if (!at) return 17;
         copy(at_address(at), d, bytes[1]);
         o.at = at;
         o.end = at + bytes[1];
@@ -954,19 +817,23 @@ u32 place(const Slot& s, File* file, Placed& o) {
         u32 state = 0;
         for (u32 k = 0; k < blocks[1]; ++k) state += purposes[1][k] == kDisplayState;
         if (!o.display && !state) o.display = 4;
+        const u32 before = s.taken;
         if (!o.display)
-            o.display = place_part(section[kGuip], bytes[kGuip], o.end, limit, block_bytes[1], block_align[1], purposes[1],
-                                   blocks[1], stock_os, 3, o.gui);
+            o.display = place_part(section[kGuip], bytes[kGuip], s, block_bytes[1], block_align[1], purposes[1], blocks[1],
+                                   stock_os, 3, o.gui);
         if (!o.display) {
-            o.renderer = align_up(o.gui.end, 4);
             o.renderer_bytes = renderer_bytes(*o.record) + o.record->frame;
-            if (o.renderer > limit || o.renderer_bytes > limit - o.renderer) o.display = 17;
+            o.renderer = take(s, o.renderer_bytes, 4);
+            if (!o.renderer) o.display = 17;
         }
-        if (o.display) return 0;
+        if (o.display) {
+            // The generic page: whatever the GUI part took goes back.
+            while (s.taken > before) give_last(s);
+            return 0;
+        }
         for (u32 k = 0; k < o.gui.blocks; ++k)
             if (o.gui.purposes[k] == kDisplayState && !o.state) o.state = o.gui.block_at[k];
         clear(o.renderer, o.renderer + o.renderer_bytes);
-        o.end = o.renderer + o.renderer_bytes;
         return 0;
     }
     return 0;
@@ -1102,73 +969,8 @@ void add_rows(u32 k, const Placed& o, bool registered) {
     ++sdk_synth_control_count;
 }
 
-// ---- The audio role: registration at boot, then loads and releases on demand (https://github.com/trappar/xy-forever/issues/69) ----
-// The arena: the loadable area (capped by a development build's --loadable-area) and the
-// blocks placed in it, by address; its free space is the gaps between them, so a block
-// released merges with its free neighbours at once. First fit (loadable.py Arena). One
-// arena today, for each slot's part and blocks together; https://github.com/trappar/xy-forever/issues/76 can add faster ones (L2, L1)
-// with the same calls, and split a slot's hot code from its state.
-const u32 kAreaLimit = @AREA_LIMIT@;  // bytes, 0 for the whole area
-// --loadable-period (a development build): each part starts at its ID's offset modulo
-// kPeriod (loadable.py placement_offset), so the cache sets its code takes don't depend on
-// the parts placed before it; 0 packs them, each at its own alignment.
-const u32 kPeriod = @PERIOD@;
-static_assert(kPeriod == 0 || (kPeriod >= 4096 && !(kPeriod & (kPeriod - 1))), "A power of two from 4 KiB");
-const u32 kPeriodLines = kPeriod ? kPeriod / kLine : 1;  // never a division by zero, even where unused
-u32 spread(const char* id, u32 align) {
-    if (!kPeriod) return 0;
-    u32 h = 0x811c9dc5u;
-    for (u32 i = 0; i < 16 && id[i]; ++i) h = (h ^ static_cast<u8>(id[i])) * 0x01000193u;
-    return (h % kPeriodLines * kLine) & ~(align - 1);
-}
-const u32 kBlocks = kSlots;
-struct Block { u32 at, end, owner; };
-struct Arena { u32 base, end, count; Block blocks[kBlocks]; };
-Arena sdram;
-u32 reserve(Arena& a, u32 bytes, u32 align, u32 owner, u32 offset) {
-    if (a.count == kBlocks) return 0;
-    for (u32 i = 0, from = a.base;; from = a.blocks[i++].end) {
-        const u32 limit = i < a.count ? a.blocks[i].at : a.end,
-                  start = kPeriod ? from + ((offset - from) & (kPeriod - 1)) : align_up(from, align);
-        if (start >= from && start <= limit && bytes <= limit - start) {
-            for (u32 j = a.count; j > i; --j) a.blocks[j] = a.blocks[j - 1];
-            a.blocks[i] = Block{start, start + bytes, owner};
-            ++a.count;
-            return start;
-        }
-        if (i == a.count) return 0;
-    }
-}
-void release(Arena& a, u32 at) {
-    u32 i = 0;
-    while (i < a.count && a.blocks[i].at != at) ++i;
-    if (i == a.count) return;
-    for (--a.count; i < a.count; ++i) a.blocks[i] = a.blocks[i + 1];
-}
-// The arena's log line, up to its limit's note: `arena at= bytes=`, and `period=` with one.
-u32 arena_line() {
-    const u32 at = hex(put(0, "arena at=", sdram.base), " bytes=", sdram.end - sdram.base);
-    return kPeriod ? put(at, " period=", kPeriod) : at;
-}
-// The free bytes, and the largest gap.
-u32 free_bytes(const Arena& a, u32& largest) {
-    u32 total = 0;
-    largest = 0;
-    for (u32 i = 0, from = a.base;; from = a.blocks[i++].end) {
-        const u32 gap = (i < a.count ? a.blocks[i].at : a.end) - from;
-        total += gap;
-        if (gap > largest) largest = gap;
-        if (i == a.count) return total;
-    }
-}
-u32 put_free(u32 at) {
-    u32 largest;
-    const u32 free = free_bytes(sdram, largest);
-    return put(put(at, " free=", free), " largest=", largest);
-}
-
 // Registers one slot from its file's prefix (or the silent record); one log line. Nothing
-// is placed: the slot's plan says how much room its part and blocks take.
+// is activated yet (activate).
 typedef char Path[sizeof kFolder + 1 + 16 + 8];
 void path_of(const Slot& s, Path& path) {
     u32 n = 0;
@@ -1209,18 +1011,20 @@ void register_slot(u32 k) {
         s.imports = o.imports;
         s.fixups = o.fixups;
         s.bytes = file_bytes;
-        s.plan = o.plan;
+        s.audio = o.audio;
     }
     const int result = sdk_register_engine(&s.record);
     s.registered = static_cast<u32>(result);
     if (!reason && result < 1) reason = 18;  // the registrar refused the numbers or the name
     s.reason = reason;
+    if (reason) give_back(s);
+    else s.factory = reinterpret_cast<Factory>(static_cast<Address>(s.audio.entries[0]));
     add_rows(k, o, result >= 1);
     u32 at = put(put(put(put(0, "slot ", k), " "), s.id), " line=", s.line);
     at = put(put(at, " engine=", s.engine), " page=", s.page);
     if (!reason) {
-        at = put(put(put(put(at, " ready ms=", ticks * 328 / 1000), " name="), s.name), " need=", s.plan.bytes);
-        at = put(put(put(at, " align=", s.plan.align), " file=", s.bytes), " fixups=", s.fixups);
+        at = put(put(put(put(at, " ready ms=", ticks * 328 / 1000), " name="), s.name), " heap=", s.heap);
+        at = put(put(hex(at, " at=", s.audio.at), " file=", s.bytes), " fixups=", s.fixups);
         at = put_stages(at, prefix_bytes);
     } else {
         at = put(at, " failed reason=", reason);
@@ -1230,244 +1034,21 @@ void register_slot(u32 k) {
     audio_publish(k);
 }
 
+// The heap the slots hold, for the log's summary line.
+u32 heap_used() {
+    u32 n = 0;
+    for (u32 k = 0; k < slot_count; ++k) n += slots[k].heap;
+    return n;
+}
 void load_all() {
-    cursor = area_base();
     start_log();
-    sdram.base = area_base();
-    sdram.end = kAreaLimit && kAreaLimit < area_end() - sdram.base ? sdram.base + kAreaLimit : area_end();
     if (read_index()) {
-        emit(put(hex(put(0, "index slots=", slot_count), " area=", cursor), " bytes=", area_end() - cursor));
+        emit(put(0, "index slots=", slot_count));
         for (u32 k = 0; k < slot_count; ++k) register_slot(k);
-        emit(put(arena_line(), kAreaLimit ? " (limited)" : ""));
+        emit(put(0, "heap used=", heap_used()));
     }
     for (u32 k = slot_count; k < kSlots; ++k) slots[k].reason = 0;
 }
-
-// A load streams the file once, in order, adding every byte to the CRC: up to the image
-// through the placement itself (free until the image is in), the image straight into
-// place, then the imports, the fix-ups (applied as they come) and the rest through the
-// room after the image (or `spare` when that is small). The file must be the one
-// registered at boot (size and CRC), and nothing of it runs before the whole CRC matched.
-struct Stream { File* file; u32 crc, at; };
-u32 spare[256];
-bool take(Stream& f, unsigned char* to, u32 n) {
-    const u32 got = n ? file_read(to, 1, n, f.file) : 0;
-    stage_end(kRead);
-    f.crc = crc32(f.crc, to, got);
-    stage_end(kCheck);
-    f.at += got;
-    return got == n;
-}
-bool skip(Stream& f, u32 to, unsigned char* sink, u32 room) {
-    while (f.at < to)
-        if (!take(f, sink, most(to - f.at, room))) return false;
-    return f.at == to;
-}
-u32 stream_part(File* file, const Plan& p, u32 start) {
-    Stream f = {file, 0, 64};
-    unsigned char head[64], imports[256];
-    if (file_read(head, 1, 64, file) != 64) return 3;
-    if (get32(head + 8) != p.size || get32(head + 12) != p.crc) return 4;  // not the file registered at boot
-    put16(head + 12, 0);
-    put16(head + 14, 0);
-    f.crc = crc32(0, head, 64);
-    unsigned char* place = at_address(start);
-    if (!skip(f, p.images_at, place, p.bytes) || !take(f, place, p.image)) return 3;
-    const bool roomy = p.bytes - p.image >= sizeof spare;
-    unsigned char* sink = roomy ? place + p.image : reinterpret_cast<unsigned char*>(spare);
-    const u32 room = roomy ? p.bytes - p.image : sizeof spare;
-    if (!skip(f, p.imports_at, sink, room) || !take(f, imports, 4 * p.imports)) return 3;
-    for (u32 k = 0; k < p.imports; ++k)
-        if (get32(imports + 4 * k) >= kExportCount) return 16;
-    u32 block_at[4];
-    for (u32 k = 0; k < p.blocks; ++k) block_at[k] = start + p.block_at[k];
-    if (!skip(f, p.fixups_at, sink, room)) return 3;
-    for (u32 done = 0, n; done < p.fixups; done += n) {
-        n = most(p.fixups - done, room / p.fixup_bytes);
-        if (!take(f, sink, n * p.fixup_bytes)) return 3;
-        for (u32 j = 0; j < n; ++j)
-            if (const u32 reason = fix(sink + j * p.fixup_bytes, place, start, p.image, p.bss, imports, p.imports, block_at,
-                                       p.block_bytes, p.blocks, p.stock_os))
-                return reason;
-        stage_end(kPlace);
-    }
-    if (!skip(f, p.size, sink, room) || file_read(head, 1, 1, file) != 0) return 3;
-    if (f.crc != p.crc) return 4;
-    clear(start + p.image, start + p.bytes);  // bss and blocks start zeroed
-    stage_end(kPlace);
-    // Only the code needs the caches synced: the bss and blocks are reached only through
-    // the data cache, never fetched or moved by DMA.
-    sdk_loader_sync(start, start + p.image);
-    stage_end(kSync);
-    return 0;
-}
-
-// The hook on the audio role's two calls of stock's track-engine setter 8d50e740
-// (8d5b1324, message 0xa0; 8d57c87a, track 0 before an offline render) calls stock, then
-// records the change: ticks, track, the engine table's number before and after (A's table
-// at 11b01d48, tracks 0-7), the setter's number and extra word, the stack pointer and the
-// site. Once the audio role has registered its slots, it posts one job per burst to stock's
-// bg_worker (8d4dd728, as the sample manager submits), below every message task and audio,
-// which loads what the tracks name (residency_job). Log lines: docs/loadable.md "Logs".
-const u32 kEngines = 0x11b01d48, kSetter = 0x8d50e740, kJobs = 0x8d4dd728;
-const u32 kSites[2] = {0x8d5b1328, 0x8d57c87e};  // return addresses of the hooked calls
-u32 engine_at(u32 track) {
-    return track < 8 ? reinterpret_cast<const volatile u32*>(static_cast<Address>(kEngines))[track] : 255;
-}
-u32 stack_pointer() {
-    u32 sp;
-    asm volatile("%0 = SP;" : "=d"(sp));
-    return sp;
-}
-struct Change { u32 ticks, track, before, number, after, extra, sp, site; };
-const u32 kChanges = 64;
-Change changes[kChanges];
-volatile u32 changes_made, changes_lost;
-u32 changes_shown, lost_shown;
-volatile u32 job_queued;
-bool audio_ready;  // the audio role registered its slots and wrote its log
-u32 jobs;
-u32 pinned;  // preloaded slots (kPreload), never released
-
-// c t=<ticks> tr=<track> <before>><after> n=<number> x=<extra> sp=<sp> at=<site 1|2>, for
-// tracks 0-7 (the others never change A's table).
-void show_changes() {
-    for (const u32 made = changes_made; changes_shown != made; ++changes_shown) {
-        const Change& c = changes[changes_shown % kChanges];
-        if (c.track >= 8) continue;
-        u32 at = put(put(put(put(0, "c t=", c.ticks), " tr=", c.track), " "), c.before);
-        at = put(put(put(at, ">", c.after), " n=", c.number), " x=", c.extra);
-        emit(put(hex(at, " sp=", c.sp), " at=", c.site));
-    }
-    if (changes_lost != lost_shown) emit(put(0, "c lost=", lost_shown = changes_lost));
-}
-
-// Which slots tracks 0-7 name now (A's engine table), bit per slot.
-u32 named_slots() {
-    u32 named = 0;
-    for (u32 track = 0; track < 8; ++track)
-        for (u32 k = 0, e = engine_at(track); k < slot_count; ++k)
-            if (slots[k].engine == e) named |= 1u << k;
-    return named;
-}
-bool resident(u32 k) { return slots[k].factory != nullptr; }
-// Releases a slot's placement: its proxies go silent first (a new generation, with the
-// factory cleared, in one step no method can interrupt), then its block is free.
-void unload(u32 k) {
-    Slot& s = slots[k];
-    u32 mask;
-    asm volatile("CLI %0;" : "=d"(mask) : : "memory");
-    s.factory = nullptr;
-    ++s.generation;
-    asm volatile("STI %0;" : : "d"(mask) : "memory");
-    release(sdram, s.at);
-    const u32 t = sdk_voice_ticks();
-    u32 at = put(put(put(put(put(0, "release ", k), " "), s.id), " t=", t), " idle-ms=", (t - s.used) * 328 / 1000);
-    emit(put_free(put(hex(at, " at=", s.at), " used=", s.end - s.at)));
-    s.at = s.end = 0;
-}
-// The victims, least recently used first, that make room for `bytes`: resident slots no
-// track names. Tried on a copy of the arena first, so nothing is released for a machine
-// that would not fit anyway; returns the count of victims needed (in `order`), or -1.
-int victims(u32 named, u32 bytes, u32 align, u32 offset, u32 (&order)[kSlots]) {
-    Arena trial = sdram;
-    const u32 now = sdk_voice_ticks();
-    u32 taken = 0;
-    for (int n = 0;; ++n) {
-        if (reserve(trial, bytes, align, kSlots, offset)) return n;
-        u32 v = slot_count;
-        for (u32 k = 0; k < slot_count; ++k)
-            if (resident(k) && !(named >> k & 1) && !(taken >> k & 1) && (v == slot_count || now - slots[k].used > now - slots[v].used))
-                v = k;
-        if (v == slot_count) return -1;
-        taken |= 1u << v;
-        order[n] = v;
-        release(trial, slots[v].at);
-    }
-}
-// Places one slot a track names: releases the victims, streams the part in, then gives the
-// slot its factory (after the cache sync); one log line. 17 when no release makes room.
-void load(u32 k, u32 named) {
-    Slot& s = slots[k];
-    const u32 t = sdk_voice_ticks();
-    u32 order[kSlots], start = 0, reason = 17;
-    const u32 offset = spread(s.id, s.plan.align);
-    const int n = victims(named, s.plan.bytes, s.plan.align, offset, order);
-    for (int i = 0; i < n; ++i) unload(order[i]);
-    if (n >= 0) start = reserve(sdram, s.plan.bytes, s.plan.align, k, offset);
-    if (start) {
-        stages_start();
-        Path path;
-        path_of(s, path);
-        File* file = file_open(path, "rb");
-        reason = file ? stream_part(file, s.plan, start) : 1;
-        if (file) file_close(file);
-        if (reason) release(sdram, start);
-    }
-    u32 at = put(put(put(put(0, "load ", k), " "), s.id), " t=", t);
-    if (!reason) {
-        s.at = start;
-        s.end = start + s.plan.bytes;
-        ++s.loads;
-        opxy::platform::barrier();
-        s.factory = reinterpret_cast<Factory>(static_cast<Address>(start + s.plan.entries[0]));
-        at = put(hex(put(at, " ms=", (sdk_voice_ticks() - t) * 328 / 1000), " at=", start), " used=", s.plan.bytes);
-        at = put_stages(at, s.bytes);
-    } else {
-        at = put(put(at, " failed reason=", reason), " need=", s.plan.bytes);
-    }
-    emit(put_free(at));
-    const bool changed = s.reason != reason;
-    s.reason = reason;
-    if (changed) audio_announce(k);
-    else audio_publish(k);
-}
-
-// preload slots=<n>, then a load line per enabled slot in the index's order (each pinned once
-// resident), then pinned=<bit per slot>.
-void preload() {
-    emit(put(0, "preload slots=", slot_count));
-    for (u32 k = 0; k < slot_count; ++k) {
-        const Slot& s = slots[k];
-        if (static_cast<int>(s.registered) >= 1 && s.plan.bytes && !resident(k) && !s.reason) load(k, pinned);
-        if (resident(k)) pinned |= 1u << k;
-    }
-    emit(hex(0, "pinned=", pinned));
-}
-
-// job <n> t=<ticks> tracks=<changed, bit per track> sp=<sp> waited-ms=<since the first change>,
-// the changes, the engine table, then a load line for each slot a track names that is not
-// resident (a failed one again only for 17), release lines before it as needed, and
-// `resident=<bit per slot> named=<bit per slot>` with the arena's free bytes.
-void residency_job(u32) {
-    job_queued = 0;  // cleared first, so a change during this pass queues another
-    opxy::platform::barrier();
-    const u32 t = sdk_voice_ticks(), first = changes_shown, made = changes_made;
-    u32 tracks = 0;
-    for (u32 i = first; i != made; ++i) tracks |= 1u << (changes[i % kChanges].track & 31);
-    u32 at = hex(hex(put(put(0, "job ", ++jobs), " t=", t), " tracks=", tracks), " sp=", stack_pointer());
-    emit(put(at, " waited-ms=", made != first ? (t - changes[first % kChanges].ticks) * 328 / 1000 : 0));
-    show_changes();
-    at = put(0, "engines");
-    for (u32 track = 0; track < 8; ++track) at = put(put(at, " "), engine_at(track));
-    emit(at);
-    const u32 named = named_slots();
-    for (u32 k = 0; k < slot_count; ++k)
-        if (named >> k & 1) slots[k].used = t;
-    if (kPreload && jobs == 1) preload();
-    for (u32 track = 0; track < 8; ++track)
-        for (u32 k = 0, e = engine_at(track); k < slot_count; ++k) {
-            const Slot& s = slots[k];
-            if (s.engine == e && static_cast<int>(s.registered) >= 1 && s.plan.bytes && !resident(k) &&
-                (!s.reason || s.reason == 17))
-                load(k, named | named_slots() | pinned);
-        }
-    u32 loaded = 0;
-    for (u32 k = 0; k < slot_count; ++k) loaded |= static_cast<u32>(resident(k)) << k;
-    emit(put_free(hex(hex(0, "resident=", loaded), " named=", named)));
-    save(true, kAudioLog);
-}
-
 
 // Every few seconds on the GUI, a line for each slot whose tracks or audio word changed;
 // the audio word of each slot is caught from the telemetry table each frame.
@@ -1831,8 +1412,8 @@ void gui_slot(u32 k) {
     if (!reason) {
         for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
         descs[k] = at_address(o.at);
-        cursor = o.end;
-        s.plan = o.plan;  // the audio part's, read only preloading (gui_preload)
+        s.audio = o.audio;  // placed only preloading, for the benchmark
+        if (kPreload) s.factory = reinterpret_cast<Factory>(static_cast<Address>(o.audio.entries[0]));
         if (!o.display) {  // the part page, unless the audio role's word says it failed (follow_audio)
             Display& v = displays[k];
             kept[k] = o.record;
@@ -1844,7 +1425,7 @@ void gui_slot(u32 k) {
             display_layout(v, o.renderer);
         }
     }
-    s.record.factory = reinterpret_cast<const char*>(kFactories[k]);  // called here only by the benchmark (gui_preload)
+    s.record.factory = reinterpret_cast<const char*>(kFactories[k]);  // called here only by the benchmark (preloading)
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
@@ -1879,18 +1460,6 @@ void gui_reregister(u32 k) {
     Slot& s = slots[k];
     if (sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
 }
-// Preloading, for the benchmark (stock's diagnostic runs on this role): every enabled slot's
-// audio part, in the index's order, into the room above the GUI's own sections, as the audio
-// role places it (load, its log lines included); the slot's factory then gives the part's
-// voices here too. Pinned; nothing here releases a part.
-void gui_preload() {
-    sdram.base = align_up(cursor, kLine);
-    sdram.end = kAreaLimit && kAreaLimit < area_end() - sdram.base ? sdram.base + kAreaLimit : area_end();
-    sdram.count = 0;
-    emit(put(put(arena_line(), kAreaLimit ? " (limited)" : ""),
-             " (gui)"));
-    preload();
-}
 bool gui_loaded;
 void gui_load_all() {
     if (gui_loaded) {
@@ -1898,14 +1467,12 @@ void gui_load_all() {
         return;
     }
     gui_loaded = true;
-    cursor = area_base();
     start_log();
     if (read_index()) {
-        emit(put(hex(put(0, "index slots=", slot_count), " (gui) area=", cursor), " bytes=", area_end() - cursor));
+        emit(put(put(0, "index slots=", slot_count), " (gui)"));
         catch_audio();
         for (u32 k = 0; k < slot_count; ++k) gui_slot(k);
-        emit(put(put(put(0, "gui used=", cursor - area_base()), " ms="), gui_ticks * 328 / 1000));
-        if (kPreload) gui_preload();
+        emit(put(put(put(0, "gui heap used=", heap_used()), " ms="), gui_ticks * 328 / 1000));
     }
 }
 
@@ -1981,7 +1548,7 @@ bool presets_noted;
 int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {
     if (k >= slot_count) return 0;
     const Slot& s = slots[k];
-    if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !resident(k)) return 2;
+    if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !s.factory) return 2;
     if (id) *id = s.id;
     if (engine) *engine = s.engine;
     if (factory) *factory = kFactories[k];
@@ -2006,11 +1573,8 @@ void sdk_loader_event(u32 kind) {
     }
     if (kind != kSynthAudio || audio_inits++) return;
     load_all();
-    show_changes();
     format_events();
     save(true, kAudioLog);
-    opxy::platform::barrier();
-    audio_ready = true;
 }
 
 // The catalog adapter (startup.cpp): 0 when the name is no slot's; else 1 to admit it (its
@@ -2073,37 +1637,8 @@ void sdk_loader_project(void* project) {
 // Once a GUI frame: events, status lines, and the log written every few seconds.
 void sdk_loader_frame() {
     format_events();
-    show_changes();  // the engine hook's, should the GUI role ever call it
     note_first_frame();
     status();
     follow_audio();
     save(false);
-}
-
-// The engine hook (profile: service loadable), at both calls of stock's track-engine setter:
-// its arguments as the callers pass them (the fourth and fifth on the stack), forwarded
-// unchanged; then one record, made with interrupts off (any message task may call it), and
-// the residency job posted unless one is waiting. Nothing heavy runs here: the dispatcher
-// also carries the note messages.
-void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) {
-    const u32 back = static_cast<u32>(reinterpret_cast<Address>(__builtin_return_address(0)));
-    const u32 before = engine_at(track);
-    stock<void(void*, u32, u32, u32, u32)>(kSetter)(object, track, number, extra, more);
-    const Change c = {sdk_voice_ticks(), track, before, number, engine_at(track), extra, stack_pointer(),
-                      back == kSites[0] ? 1u : back == kSites[1] ? 2u : 0u};
-    u32 mask;
-    asm volatile("CLI %0;" : "=d"(mask) : : "memory");
-    const u32 made = changes_made;
-    if (made - changes_shown < kChanges) {
-        changes[made % kChanges] = c;
-        changes_made = made + 1;
-    } else {
-        changes_lost = changes_lost + 1;
-    }
-    const bool post = audio_ready && !job_queued;
-    if (post) job_queued = 1;
-    asm volatile("STI %0;" : : "d"(mask) : "memory");
-    // 8d4dd728 (context, 0, job, 0), as on the GUI role (sample_overview_stock.cpp); A's sample
-    // cache (message 0xa4) submits to the same queue.
-    if (post) stock<void(u32, u32, void (*)(u32), u32)>(kJobs)(0, 0, &residency_job, 0);
 }
