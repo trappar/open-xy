@@ -435,6 +435,17 @@ class Glue(unittest.TestCase):
         with self.assertRaises(ValueError):
             L.generate(tempfile.gettempdir(), machines, 'loaded')
 
+    def test_a_slot_may_hold_every_block_it_takes(self):
+        # A preloading GUI role takes the audio role's blocks (part, voice pool, L2 blob) and its
+        # own (descriptor, GUI part, renderer): with room for five, every renderer was refused
+        # (display=generic reason=no-room) once the voice pool took a block of its own.
+        with tempfile.TemporaryDirectory() as folder:
+            text = L.generate(folder, [machine('sift')], '/yaffs2').read_text()
+        taken = int(text.split('const u32 kTaken = ')[1].split(';')[0])
+        sites = text.count('take(s, ')
+        self.assertEqual(text.count('place_part(section['), 2)  # AUDP and GUIP, one block each
+        self.assertGreaterEqual(taken, sites + 1)
+
     def test_preset_check_answers_from_the_index(self):
         # Device test 8: stock's preset scan asks before the GUI role registers anything,
         # so an answer that waited for registration hid every loaded machine's presets.

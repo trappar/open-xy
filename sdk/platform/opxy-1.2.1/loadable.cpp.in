@@ -184,7 +184,9 @@ const u32 kSlots = @SLOTS@, kIndexBytes = @INDEX_BYTES@, kSeen = 512, kLine = 32
 // A placed part: where it is, its entries (addresses), its blocks' addresses and purposes.
 struct Part { u32 at, end, image, imports, fixups, veneers, entries[8], block_at[4], purposes[4], blocks; };
 // One generic slot: the same for any machine.
-const u32 kTaken = 5;  // heap blocks a slot may hold (GUI role: descriptor, GUI part, renderer, audio part, L2 blob)
+// Heap blocks a slot may hold: on the audio role its audio part, voice pool and L2 blob; on the GUI
+// role its descriptor, GUI part and renderer, and with --loadable-preload the audio role's three too.
+const u32 kTaken = 6;
 struct Slot {
     Record record;                 // built from the file and the index
     char id[16], name[16];
