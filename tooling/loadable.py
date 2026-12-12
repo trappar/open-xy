@@ -273,16 +273,16 @@ PLAYER_OPTIONS = ('trackInstrument', 'controlUpdates', 'saveShift', 'shiftButton
 
 def player_disqualified(m):
     """Why a note player cannot be loadable (feasibility, trappar/open-xy#36): one using an optional
-    player service (lifecycle, project state, loops, global state, buttons, turns, track instrument),
-    or two pages (its second page needs its own page, which a loaded player does not carry yet: the
-    stock Maestro page stands in for it)."""
+    player service not tried loaded yet (loops, global state, buttons, turns, track instrument, more
+    room or extra state), or two pages (not tried loaded yet). Its own page and Shift row, lifecycle
+    and project state are carried (own pages and state)."""
     from .definitions import paged
     resources = m.definition['resources']
     used = [k for k in PLAYER_OPTIONS if resources.get(k)]
     if used:
         return 'an optional player service (' + ', '.join(used) + ')'
     if paged(m.definition):
-        return 'two pages (its own page is not carried yet)'
+        return 'two pages (not tried loaded yet)'
     return None
 
 
