@@ -40,6 +40,7 @@
 #include "barrier.hpp"
 #include "benchmark.hpp"
 #include "players.hpp"
+#include "sample_machines.hpp"
 
 using opxy::u32;
 using opxy::u8;
@@ -63,6 +64,12 @@ void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more)
 u32 sdk_player_substitute(u32 selected) __asm__("sdk_player_substitute") __attribute__((weak));
 extern u32 (*sdk_screen_substitute)(u32) __asm__("sdk_screen_substitute");
 u32 sdk_loader_fx_list(void* list, const void* name, u32 id) __asm__("sdk_loader_fx_list");
+// The WAV reader's file calls (profile: service loadable; feasibility, open-xy#36): a sample slot's samples served
+// from its file.
+void* sdk_loader_sample_open(const char* path, const char* mode) __asm__("sdk_loader_sample_open");
+u32 sdk_loader_sample_read(void* data, u32 size, u32 count, void* file) __asm__("sdk_loader_sample_read");
+int sdk_loader_sample_seek(void* file, long offset, int whence) __asm__("sdk_loader_sample_seek");
+int sdk_loader_sample_close(void* file) __asm__("sdk_loader_sample_close");
 // The loadable area: the rest of the module region, from the module's end to 16 KiB below the
 // relocated stock tables, which a core-file build's boot stub takes (both linkers define the bounds).
 extern unsigned char sdk_loadable_area_start[] __asm__("sdk_loadable_area_start");
@@ -123,6 +130,7 @@ u32 file_write(const void* data, u32 size, u32 count, File* file) {
     return stock<u32(const void*, u32, u32, File*)>(0x8fed0780)(data, size, count, file);
 }
 void file_close(File* file) { stock<int(File*)>(0x8fed00ae)(file); }
+int file_seek(File* file, long offset, int whence) { return stock<int(File*, long, int)>(0x8fed06cc)(file, offset, whence); }
 u32 value(const char* symbol) { return static_cast<u32>(reinterpret_cast<Address>(symbol)); }
 unsigned char* at_address(u32 address) { return reinterpret_cast<unsigned char*>(static_cast<Address>(address)); }
 
@@ -141,7 +149,7 @@ struct Counts { u32 factory, render, start, peak; };
 // and bss, then its request blocks (offsets block_at), `bytes` in all.
 struct Plan {
     u32 crc, size, stock_os, images_at, image, bss, imports_at, imports, fixups_at, fixups, fixup_bytes;
-    u32 align, bytes, entries[2], blocks, block_at[4], block_bytes[4];
+    u32 align, bytes, entries[3], entry_count, blocks, block_at[4], block_bytes[4];
 };
 struct Slot {
     Record record;                 // built from the file and the index
@@ -150,6 +158,8 @@ struct Slot {
     u32 effect;                    // a send effect (index token `effect`): engine is its effect number
     u32 player;                    // a note player (index token `player`; feasibility, open-xy#36): engine is its stock
                                    // player type (6..31); only the GUI role reads its file (the sequencer runs there)
+    u32 sample;                    // a sample engine (index token `sample`; feasibility, open-xy#36): page is its stock
+                                   // sampler's, its record receives samples, its file serves its samples (Window)
     u32 at, end;                   // the placement while resident (GUI role: the descriptor's and part's)
     Factory factory;               // the part's entry 0 while resident (audio role)
     u32 generation;                // counts releases: an object of an older placement is never called
@@ -160,7 +170,10 @@ struct Slot {
 };
 Slot slots[kSlots];
 u32 slot_count;
-bool synth(const Slot& s) { return !s.effect && !s.player; }
+// An engine slot: a synth's or a sample engine's (a track names it by its engine number).
+bool engine_slot(const Slot& s) { return !s.effect && !s.player; }
+// A synth: an engine slot with a page of its own.
+bool synth(const Slot& s) { return engine_slot(s) && !s.sample; }
 // A slot's parameter names on the audio role, from its descriptor at boot, so no stock
 // caller holds a string inside a part that may be released.
 char labels[kSlots][8][16];
@@ -325,7 +338,7 @@ const void* const proxy_vtable[11] = {
 // A slot's factory (audio role): the index's proxy, aimed at the part's object while the
 // slot is resident, else at nothing (silent). The target is cleared first and its object
 // written last, so a method that interrupts the update sees nothing or the new object.
-void* factory_of(u32 k, u32 index) {
+void* factory_of(u32 k, u32 index, u32 track) {
     Slot& s = slots[k];
     ++s.counts.factory;
     audio_publish(k);
@@ -337,16 +350,23 @@ void* factory_of(u32 k, u32 index) {
     t.generation = s.generation;
     t.stereo = 0;
     proxies[i].vtable = proxy_vtable;
-    void* object = s.factory ? s.factory(index) : nullptr;
+    // A sample engine's factory takes the track too (sample_voice.cpp.in); a synth's ignores it.
+    void* object = s.factory ? reinterpret_cast<void* (*)(u32, u32)>(s.factory)(index, track) : nullptr;
     opxy::platform::barrier();
     t.object = object;
     return &proxies[i];
 }
-template <u32 K> void* slot_factory(u32 index) { return factory_of(K, index); }
+template <u32 K> void* slot_factory(u32 index) { return factory_of(K, index, 0); }
+template <u32 K> void* slot_sample_factory(u32 index, u32 track) { return factory_of(K, index, track); }
 #define OXL_EIGHT(n) &slot_factory<n>, &slot_factory<n + 1>, &slot_factory<n + 2>, &slot_factory<n + 3>, \
     &slot_factory<n + 4>, &slot_factory<n + 5>, &slot_factory<n + 6>, &slot_factory<n + 7>
 const Factory kFactories[] = {OXL_EIGHT(0), OXL_EIGHT(8), OXL_EIGHT(16), OXL_EIGHT(24)};
 static_assert(sizeof kFactories / sizeof kFactories[0] == kSlots, "One factory per slot");
+#define OXL_SAMPLE_EIGHT(n) &slot_sample_factory<n>, &slot_sample_factory<n + 1>, &slot_sample_factory<n + 2>, \
+    &slot_sample_factory<n + 3>, &slot_sample_factory<n + 4>, &slot_sample_factory<n + 5>, &slot_sample_factory<n + 6>, \
+    &slot_sample_factory<n + 7>
+void* (*const kSampleFactories[])(u32, u32) = {OXL_SAMPLE_EIGHT(0), OXL_SAMPLE_EIGHT(8), OXL_SAMPLE_EIGHT(16),
+                                                OXL_SAMPLE_EIGHT(24)};
 
 // ---- Loaded send effects (feasibility, open-xy#36) ----
 // Stock builds an effect in place, in the mixer's 480-byte slot of its track (the sends are 14
@@ -637,7 +657,9 @@ void index_line(const unsigned char* p, u32 n, u32 number_of_line, char (*seen)[
                         token[4][3] == 'e' && token[4][4] == 'c' && token[4][5] == 't';
     const bool player = count == 5 && length[4] == 6 && token[4][0] == 'p' && token[4][1] == 'l' && token[4][2] == 'a' &&
                         token[4][3] == 'y' && token[4][4] == 'e' && token[4][5] == 'r';
-    if (effect || player) count = 4;
+    const bool sample = count == 5 && length[4] == 6 && token[4][0] == 's' && token[4][1] == 'a' && token[4][2] == 'm' &&
+                        token[4][3] == 'p' && token[4][4] == 'l' && token[4][5] == 'e';
+    if (effect || player || sample) count = 4;
     bool ok = count == 4 && length[0] <= 15 && token[0][0] >= 'a' && token[0][0] <= 'z' &&
               number(token[1], length[1], engine) && number(token[2], length[2], page) &&
               ((length[3] == 2 && token[3][0] == 'o' && token[3][1] == 'n') ||
@@ -664,6 +686,7 @@ void index_line(const unsigned char* p, u32 n, u32 number_of_line, char (*seen)[
     s.off = length[3] == 3;
     s.effect = effect;
     s.player = player;
+    s.sample = sample;
     for (u32 i = 0; i < 16; ++i) s.id[i] = s.name[i] = id[i];
     s.engine = engine;
     s.page = page;
@@ -874,6 +897,8 @@ u32 plan_part(const unsigned char* part, u32 part_bytes, u32 audp_at, const u32*
     p.fixup_bytes = h.fixup_bytes;
     p.entries[0] = get32(part + h.entry_table);
     p.entries[1] = get32(part + h.entry_table + 4);
+    p.entries[2] = h.entries >= 3 ? get32(part + h.entry_table + 8) : 0;  // a sample engine's sample_engine
+    p.entry_count = h.entries;
     p.align = h.align;
     u32 next = h.image + h.bss;
     for (u32 k = 0; k < blocks; ++k) {
@@ -966,7 +991,8 @@ u32 place(const Slot& s, File* file, Placed& o) {
     if (!same(f + 20, "OPXY")) return 8;
     const u32 stock_os = get32(f + 24);
     if (stock_os && stock_os != kStockOs) return 9;
-    if (get32(f + 28) != (s.player ? 5u : s.effect ? 2u : 1u)) return 10;  // kind: a synth 1, a send effect 2, a player 5
+    // kind: a synth 1, a send effect 2, a sample engine 3, a player 5
+    if (get32(f + 28) != (s.player ? 5u : s.effect ? 2u : s.sample ? 3u : 1u)) return 10;
     for (u32 i = 0; i < 16; ++i)
         if (f[32 + i] != static_cast<unsigned char>(s.id[i])) return 11;
     const u32 count = get32(f + 56), table = get32(f + 60);
@@ -1082,6 +1108,7 @@ u32 place(const Slot& s, File* file, Placed& o) {
             return reason;
         o.imports = o.plan.imports;
         o.fixups = o.plan.fixups;
+        if (s.sample && o.plan.entry_count < 3) return 13;
     }
     if (!audio_role) {
         // The GUI role keeps the descriptor in its own area, then places the GUI part when
@@ -1135,6 +1162,11 @@ using opxy::platform::Player;
 using opxy::platform::PlayerEntry;
 PlayerEntry runtime_players[kRows];
 const Player* players_of[kSlots];
+// Loaded sample engines (feasibility, open-xy#36): the sample table (sample_machines.hpp), copied as the others, gets a
+// row per sample slot as it registers, on both roles, whether or not its file loaded (as its record stays a sampler's):
+// every sample hook finds the engine by it (the sampler's payload and note route), so stock treats it as a sampler.
+using opxy::platform::SampleMachine;
+SampleMachine runtime_samples[kRows];
 u32 player_held(u32 type);
 bool tables_ready;
 void tables_start() {
@@ -1148,7 +1180,11 @@ void tables_start() {
         runtime_companions[companion_count++] = *m;
     u32 players = 0;
     for (u32 i = 0; i < sdk_player_count && players < kRows; ++i) runtime_players[players++] = sdk_players[i];
+    u32 samples = 0;
+    for (u32 i = 0; i < sdk_sample_machine_count && samples < kRows; ++i) runtime_samples[samples++] = sdk_sample_machines[i];
     opxy::platform::barrier();
+    sdk_sample_machines = runtime_samples;
+    sdk_sample_machine_count = samples;
     sdk_players = runtime_players;
     sdk_player_count = players;
     sdk_player_held = player_held;
@@ -1179,6 +1215,7 @@ const unsigned char* parameter(u32 k, u32 i) {
 }
 int ready_of(u32 k) {
     if (k < slot_count && slots[k].effect) return sdk_effect_ready(&slots[k].record, nullptr);  // stock's FX page
+    if (k < slot_count && slots[k].sample) return sdk_engine_ready(&slots[k].record, nullptr);  // stock's sampler page
     return k < slot_count ? sdk_engine_ready(&slots[k].record, audio_role ? nullptr : &screens[k]) : 0;
 }
 int record_ready_of(u32 k) {
@@ -1245,6 +1282,15 @@ void add_rows(u32 k, const Placed& o, bool registered) {
         opxy::platform::barrier();
         m.id = s.id;
     }
+    if (s.sample && sdk_sample_machine_count < kRows) {
+        SampleMachine& m = runtime_samples[sdk_sample_machine_count];
+        m = SampleMachine();
+        m.engine_id = engine;
+        m.page = s.page;
+        m.ready = kRecordReady[k];
+        opxy::platform::barrier();
+        ++sdk_sample_machine_count;
+    }
     if (o.parameters && !s.effect && sdk_lfo_machine_count < kRows) {
         LfoMachine& l = runtime_lfo[sdk_lfo_machine_count];
         l.id = engine;
@@ -1254,7 +1300,8 @@ void add_rows(u32 k, const Placed& o, bool registered) {
         opxy::platform::barrier();
         ++sdk_lfo_machine_count;
     }
-    if (audio_role || sdk_synth_control_count >= kRows) return;
+    // No control row for a sample engine: the stock sampler page shows it, as a built-in one without its own screen.
+    if (audio_role || s.sample || sdk_synth_control_count >= kRows) return;
     SynthControls& c = runtime_controls[sdk_synth_control_count];
     c = SynthControls();
     c.id = engine;
@@ -1375,12 +1422,13 @@ void register_slot(u32 k) {
         reason = 1;  // no file
     }
     const u32 ticks = sdk_voice_ticks() - started;
-    s.record.factory = s.effect ? reinterpret_cast<const char*>(kFxFactories[k]) : reinterpret_cast<const char*>(kFactories[k]);
+    s.record.factory = s.effect ? reinterpret_cast<const char*>(kFxFactories[k]) :
+                       s.sample ? reinterpret_cast<const char*>(kSampleFactories[k]) : reinterpret_cast<const char*>(kFactories[k]);
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
     s.record.page = reinterpret_cast<const char*>(static_cast<Address>(s.page));
-    s.record.flag = 0;
+    s.record.flag = s.sample;  // a sample engine stays a sampler, silent, when its file did not load
     if (!reason) {
         for (u32 i = 0; i < 16; ++i) s.name[i] = o.name[i];
         for (u32 i = 0; i < 8; ++i)
@@ -1537,7 +1585,7 @@ u32 named_slots() {
     u32 named = 0;
     for (u32 track = 0; track < 8; ++track)
         for (u32 k = 0, e = engine_at(track); k < slot_count; ++k)
-            if (synth(slots[k]) && slots[k].engine == e) named |= 1u << k;
+            if (engine_slot(slots[k]) && slots[k].engine == e) named |= 1u << k;
     for (u32 k = 0; k < slot_count; ++k)
         if (slots[k].effect && sends_name(slots[k].engine)) named |= 1u << k;
     return named;
@@ -1601,6 +1649,8 @@ void load(u32 k, u32 named) {
         s.at = start;
         s.end = start + s.plan.bytes;
         ++s.loads;
+        // A sample engine's number, before its factory can be called (sample_voice.cpp.in sample_engine).
+        if (s.sample) reinterpret_cast<void (*)(u32)>(static_cast<Address>(start + s.plan.entries[2]))(s.engine);
         opxy::platform::barrier();
         s.factory = reinterpret_cast<Factory>(static_cast<Address>(start + s.plan.entries[0]));
         at = put(hex(put(at, " ms=", (sdk_voice_ticks() - t) * 328 / 1000), " at=", start), " used=", s.plan.bytes);
@@ -1631,6 +1681,7 @@ void preload() {
 // the changes, the engine table, then a load line for each slot a track names that is not
 // resident (a failed one again only for 17), release lines before it as needed, and
 // `resident=<bit per slot> named=<bit per slot>` with the arena's free bytes.
+void format_opens();
 void residency_job(u32) {
     job_queued = 0;  // cleared first, so a change during this pass queues another
     opxy::platform::barrier();
@@ -1658,6 +1709,7 @@ void residency_job(u32) {
     u32 loaded = 0;
     for (u32 k = 0; k < slot_count; ++k) loaded |= static_cast<u32>(resident(k)) << k;
     emit(put_free(hex(hex(0, "resident=", loaded), " named=", named)));
+    format_opens();
     save(true, kAudioLog);
 }
 
@@ -1683,7 +1735,7 @@ void status() {
     for (u32 k = 0; k < slot_count; ++k) {
         u32 tracks = 0;
         for (u32 track = 0; track < 8; ++track)
-            if (synth(slots[k]) ? opxy::platform::track_engine(track) == slots[k].engine : player_on(k, track)) tracks |= 1u << track;
+            if (engine_slot(slots[k]) ? opxy::platform::track_engine(track) == slots[k].engine : player_on(k, track)) tracks |= 1u << track;
         if (tracks == shown_tracks[k] && seen_word[k] == shown[k]) continue;
         shown_tracks[k] = tracks;
         const u32 w = shown[k] = seen_word[k];
@@ -2040,16 +2092,17 @@ void gui_slot(u32 k) {
         }
     }
     s.record.factory = s.effect ? reinterpret_cast<const char*>(kFxFactories[k])  // never called on this role
+                       : s.sample ? reinterpret_cast<const char*>(kSampleFactories[k])
                                 : reinterpret_cast<const char*>(kFactories[k]);  // called here only by the benchmark (gui_preload)
     s.record.parameter_name = reinterpret_cast<const char*>(kNames[k]);
     s.record.name = s.name;
     s.record.id = reinterpret_cast<const char*>(static_cast<Address>(s.engine));
     s.record.page = reinterpret_cast<const char*>(static_cast<Address>(s.page));
-    s.record.flag = reason ? 0 : o.flag;
+    s.record.flag = s.sample ? 1 : reason ? 0 : o.flag;
     screens[k] = {reinterpret_cast<char*>(&pages[k]), sizeof(Page), static_cast<const char*>(vtable_of(k)), asset_of(k),
                   &construct_page};
-    // A send effect shows on stock's FX page (21): no page of its own, only its effect record.
-    const int page = s.effect ? 1 : sdk_register_screen(&s.record, &screens[k]);
+    // A send effect shows on stock's FX page (21), a sample engine on its stock sampler's: no page of its own.
+    const int page = s.effect || s.sample ? 1 : sdk_register_screen(&s.record, &screens[k]);
     const int result = s.effect ? sdk_register_effect(&s.record) : page == 1 ? sdk_register_engine(&s.record) : -6;
     s.registered = static_cast<u32>(result);
     if (!reason && result < 1) reason = 18;
@@ -2130,7 +2183,7 @@ void gui_reregister(u32 k) {
     Slot& s = slots[k];
     if (s.player) return;  // the players table keeps it (gui_player)
     if (s.effect) sdk_register_effect(&s.record);
-    else if (sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
+    else if (s.sample || sdk_register_screen(&s.record, &screens[k]) == 1) sdk_register_engine(&s.record);
 }
 // Preloading, for the benchmark (stock's diagnostic runs on this role): every enabled slot's
 // audio part, in the index's order, into the room above the GUI's own sections, as the audio
@@ -2433,7 +2486,7 @@ void sdk_loader_event(u32 kind) {
 // too, so its page can say why), -1 to refuse it.
 int sdk_loader_catalog(const void* name, u32 id) {
     for (u32 k = 0; k < slot_count; ++k)
-        if (synth(slots[k]) && static_cast<int>(slots[k].registered) >= 1 && sdk_name_matches(&slots[k].record, name)) {
+        if (engine_slot(slots[k]) && static_cast<int>(slots[k].registered) >= 1 && sdk_name_matches(&slots[k].record, name)) {
             const bool admitted = id == slots[k].engine && ready_of(k) == 1;
             note_catalog(k, id, admitted);
             return admitted ? 1 : -1;
@@ -2538,15 +2591,211 @@ int sdk_loader_installed(const void* name) {
 void sdk_loader_project(void* project) {
     u32 mask = 0;
     for (u32 k = 0; k < slot_count; ++k)
-        if (synth(slots[k]) && uses(static_cast<const unsigned char*>(project), slots[k].engine)) mask |= 1u << k;
+        if (engine_slot(slots[k]) && uses(static_cast<const unsigned char*>(project), slots[k].engine)) mask |= 1u << k;
     record(kProject, mask, sdk_companion_outcome);
     format_events();
     save(true);
 }
 
+// ---- A sample engine's samples, served from its file (feasibility, open-xy#36) ----
+// Stock's sample reader (sample_reader.cpp; the WAV reader's methods, vtable 84041024) opens a sample by its path
+// with newlib's fopen (8d4fda5c), reads it through dr_wav's callbacks, which call fread (8d4fd7a0, 8d4fd7e2,
+// 8d4fd80a) and fseek (8d4fd85a, SEEK_SET or SEEK_CUR), and closes it (8d4fd898, 8d4fd940, 8d4fdac4). Those calls
+// come here (profile: service loadable). A path .../content/samples/<id>/<name> of a sample slot whose file this
+// role registered from a checked prefix opens the slot's file instead, at its CONT entry samples/<id>/<name>
+// (tooling/loadable.py encode_cont), behind a window: the entry's offset and bytes, and the position in it, kept
+// per open FILE, so the reader sees the sample as a file of its own. Any other path, and any other FILE, goes to
+// stock unchanged. On the audio role the reader runs on bg_worker (A's sample cache, message 0xa4), as the
+// residency job does.
+namespace {
+struct Window { File* volatile file; u32 base, bytes, at; };
+const u32 kWindows = 8;
+Window windows[kWindows];
+// The first opens that asked for a sample path, for the logs (claimed with interrupts off, written once).
+struct Open { u32 ticks, slot, base, bytes, served; char path[64]; };
+const u32 kOpens = 8;
+Open opens[kOpens];
+volatile u32 opens_made;
+u32 opens_shown, served_total, refused_total;
+const char kSamples[] = "content/samples/";
+// The slot a sample path names: .../content/samples/<id>/<name>, a sample slot registered from a checked file on this
+// role; kSlots otherwise. `key` gets samples/<id>/<name>, the path below content/ as CONT stores it.
+u32 sample_slot(const char* path, char (&key)[96]) {
+    const char* p = path;
+    for (; *p; ++p) {
+        u32 i = 0;
+        while (kSamples[i] && p[i] == kSamples[i]) ++i;
+        if (!kSamples[i]) break;
+    }
+    if (!*p) return kSlots;
+    p += sizeof kSamples - 1;
+    u32 n = 0;
+    for (const char* c = "samples/"; *c;) key[n++] = *c++;
+    char id[16] = {};
+    u32 i = 0;
+    while (p[i] && p[i] != '/' && i < 15) id[i] = p[i], ++i;
+    if (p[i] != '/') return kSlots;
+    for (const char* c = p; *c && n + 1 < sizeof key; ++c) key[n++] = *c;
+    key[n] = 0;
+    for (u32 k = 0; k < slot_count; ++k) {
+        const Slot& s = slots[k];
+        if (!s.sample || s.off || s.reason || static_cast<int>(s.registered) < 1) continue;
+        u32 j = 0;
+        while (j < 16 && s.id[j] == id[j]) ++j;
+        if (j == 16) return k;
+    }
+    return kSlots;
+}
+// The slot's file, at the CONT entry named `key`: its offset (`base`) and bytes; null when there is none.
+File* open_entry(u32 k, const char* key, u32& base, u32& bytes) {
+    Path path;
+    path_of(slots[k], path);
+    File* file = file_open(path, "rb");
+    if (!file) return nullptr;
+    unsigned char b[64];
+    bool found = false;
+    if (file_read(b, 1, 64, file) == 64 && same(b, "XYMD")) {
+        const u32 size = get32(b + 8), rows = get32(b + 56), table = get32(b + 60);
+        u32 at = 0, length = 0;
+        for (u32 r = 0; r < rows && r < 16 && !at; ++r) {
+            unsigned char row[16];
+            if (file_seek(file, static_cast<long>(table + 16 * r), 0) || file_read(row, 1, 16, file) != 16) break;
+            if (same(row, "CONT")) at = get32(row + 4), length = get32(row + 8);
+        }
+        // CONT: a count, then per file its path (16-bit length, UTF-8, padded to 4), its bytes (32-bit), its data (padded).
+        const u32 end = at + length;
+        if (at && end <= size && end >= at && !file_seek(file, static_cast<long>(at), 0) && file_read(b, 1, 4, file) == 4) {
+            u32 count = get32(b), next = at + 4;
+            for (; count && !found && next + 8 <= end; --count) {
+                if (file_seek(file, static_cast<long>(next), 0) || file_read(b, 1, 2, file) != 2) break;
+                const u32 n = get16(b);
+                if (n > 60 || next + 2 + n > end) break;
+                char name[64];
+                if (file_read(name, 1, n, file) != n) break;
+                const u32 data = next + align_up(2 + n, 4) + 4;
+                if (data > end || file_seek(file, static_cast<long>(data - 4), 0) || file_read(b, 1, 4, file) != 4) break;
+                const u32 m = get32(b);
+                if (m > end - data) break;
+                u32 i = 0;
+                while (i < n && key[i] == name[i]) ++i;
+                if (i == n && !key[n]) {
+                    found = !file_seek(file, static_cast<long>(data), 0);
+                    base = data;
+                    bytes = m;
+                }
+                next = data + align_up(m, 4);
+            }
+        }
+    }
+    if (found) return file;
+    file_close(file);
+    return nullptr;
+}
+Window* window_of(File* file) {
+    if (!file) return nullptr;
+    for (u32 i = 0; i < kWindows; ++i)
+        if (windows[i].file == file) return &windows[i];
+    return nullptr;
+}
+void note_open(const char* path, u32 k, u32 base, u32 bytes, bool served) {
+    u32 mask, n;
+    asm volatile("CLI %0;" : "=d"(mask) : : "memory");
+    n = opens_made;
+    if (n < kOpens) opens_made = n + 1;
+    if (served) ++served_total;
+    else ++refused_total;
+    asm volatile("STI %0;" : : "d"(mask) : "memory");
+    if (n >= kOpens) return;
+    Open& o = opens[n];
+    u32 i = 0;
+    for (; path[i] && i + 1 < sizeof o.path; ++i) o.path[i] = path[i];
+    o.path[i] = 0;
+    o.ticks = sdk_voice_ticks();
+    o.slot = k;
+    o.base = base;
+    o.bytes = bytes;
+    opxy::platform::barrier();
+    o.served = served ? 2 : 1;  // written last: the line is complete
+}
+// The opens noted since, one line each (then their totals), into this role's log.
+void format_opens() {
+    while (opens_shown < opens_made && opens[opens_shown].served) {
+        const Open& o = opens[opens_shown++];
+        u32 at = put(put(put(0, "sample-open t=", o.ticks), " path="), o.path);
+        if (o.served == 2) {
+            at = put(put(put(put(at, " served slot=", o.slot), " "), slots[o.slot].id), " offset=", o.base);
+            at = put(at, " bytes=", o.bytes);
+        } else {
+            at = put(at, o.slot < kSlots ? " not in its file" : " not a sample slot's");
+        }
+        emit(put(put(at, " served-total=", served_total), " stock-total=", refused_total));
+    }
+}
+}
+
+File* sdk_loader_sample_open(const char* path, const char* mode) {
+    char key[96];
+    const u32 k = path && mode && mode[0] == 'r' ? sample_slot(path, key) : kSlots;
+    if (k < kSlots) {
+        u32 base = 0, bytes = 0;
+        if (File* file = open_entry(k, key, base, bytes)) {
+            Window* w = nullptr;
+            u32 mask;
+            asm volatile("CLI %0;" : "=d"(mask) : : "memory");
+            for (u32 i = 0; i < kWindows && !w; ++i)
+                if (!windows[i].file) {
+                    w = &windows[i];
+                    w->base = base;
+                    w->bytes = bytes;
+                    w->at = 0;
+                    w->file = file;
+                }
+            asm volatile("STI %0;" : : "d"(mask) : "memory");
+            if (w) {
+                note_open(path, k, base, bytes, true);
+                return file;
+            }
+            file_close(file);
+        }
+    }
+    // A path below content/samples/ that stock opens is noted too (its first ones in the log, all in the total).
+    bool samples = false;
+    for (const char* p = path; p && *p && !samples; ++p) {
+        u32 i = 0;
+        while (kSamples[i] && p[i] == kSamples[i]) ++i;
+        samples = !kSamples[i];
+    }
+    if (samples) note_open(path, k, 0, 0, false);
+    return file_open(path, mode);
+}
+u32 sdk_loader_sample_read(void* data, u32 size, u32 count, File* file) {
+    Window* w = window_of(file);
+    if (!w) return file_read(data, size, count, file);
+    if (!size) return 0;
+    const u32 left = (w->bytes - w->at) / size;
+    const u32 got = file_read(data, size, count < left ? count : left, file);
+    w->at += got * size;
+    return got;
+}
+int sdk_loader_sample_seek(File* file, long offset, int whence) {
+    Window* w = window_of(file);
+    if (!w) return file_seek(file, offset, whence);
+    const long to = whence == 0 ? offset : whence == 1 ? static_cast<long>(w->at) + offset :
+                    whence == 2 ? static_cast<long>(w->bytes) + offset : -1;
+    if (to < 0 || to > static_cast<long>(w->bytes)) return -1;
+    const int result = file_seek(file, static_cast<long>(w->base) + to, 0);
+    if (!result) w->at = static_cast<u32>(to);
+    return result;
+}
+int sdk_loader_sample_close(File* file) {
+    if (Window* w = window_of(file)) w->file = nullptr;
+    return stock<int(File*)>(0x8fed00ae)(file);
+}
+
 // Once a GUI frame: events, status lines, and the log written every few seconds.
 void sdk_loader_frame() {
     format_events();
+    format_opens();
     show_changes();  // the engine hook's, should the GUI role ever call it
     note_first_frame();
     status();

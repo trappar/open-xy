@@ -715,6 +715,8 @@ def plan(machines, profile=None):
             steps = ('fx_object',)
         elif loadable.loaded(m) and m.kind == 'player':  # its GUI part only: the sequencer runs on the GUI processor
             steps = ('player_object',)
+        elif loadable.loaded(m) and m.kind == 'sample':  # its audio part only: the stock sampler page stands in
+            steps = ('sample_voice',)
         elif loadable.loaded(m):  # its audio part, then its GUI part (display); the base holds nothing of it
             steps = ('voice', *('source:' + s for s in m.sources), 'display')
         elif m.kind in ('synth', 'drum'):
@@ -1490,7 +1492,7 @@ def adapter_source(folder, m, step, sweep, services, memory=voice_heap.STANDARD)
                                                     l2_data=l2_loader.DATA_SERVICE in services and not loaded),
             'registration': lambda: generate_registration(folder, m, memory),
             'control': lambda: generate_control(folder, m),
-            'sample_voice': lambda: generate_sample_voice(folder, m, benchmark=True),
+            'sample_voice': lambda: generate_sample_voice(folder, m, benchmark=not loaded),
             'player_object': lambda: generate_player_object(folder, m),
             'record': lambda: records.generate(folder, m, sweep)}[step]()
 
@@ -1690,9 +1692,12 @@ def compile_collection(directory, toolchain, compiler, profile, machines, defini
             data, image, summary = loadable.link_body(directory, tools, execute, m, objects, address, rooms[m.id], exports,
                                                       gui_objects, gui_rooms.get(m.id, 0))
             # The index numbers it by the layout (the manager's rule; docs/loadable-standard.md section 5).
-            effect = m.kind == 'effect'
-            summary.update(engine=m.identity['effect' if effect else 'engine'], page=m.identity['page'])
-            index.append((m.id, summary['engine'], summary['page'], True, *(('effect',) if effect else ())))
+            effect, sample = m.kind == 'effect', m.kind == 'sample'
+            # A sample engine's page is its stock sampler's (its own screen is not carried yet).
+            summary.update(engine=m.identity['effect' if effect else 'engine'],
+                           page=m.sample_page if sample else m.identity['page'])
+            index.append((m.id, summary['engine'], summary['page'], True,
+                          *(('effect',) if effect else ('sample',) if sample else ())))
             # Its audio entry's stack, within the body (calls into the base's runtime are leaves).
             elf = directory / f'{m.id}.loadable.{address:x}.elf'
             summary['audio_stack_bytes'] = audio_stack_bounds(
@@ -2802,13 +2807,20 @@ def with_loadable(machines, ids):
 
 def loadable_files(directory, machines, report, prepared):
     """Each loadable machine's file (its content from `prepared` carried in CONT) and the
-    index, at their device paths below the device root, as sdk.py device push mirrors them."""
+    index, at their device paths below the device root, as sdk.py device push mirrors them.
+    A sample engine's own samples go only into its file, which serves them (feasibility,
+    trappar/open-xy#36): they leave `prepared`."""
     chosen = report.get('loadable', {})
     files = {}
     for m in machines:
         if m.id in chosen.get('machines', {}):
+            samples = f'content/samples/{m.id}/'
             content = {name.removeprefix('content/'): data for name, data in prepared.items()
-                       if name == f'content/display/{m.id}.svg' or name.startswith(f'content/presets/{m.id}/')}
+                       if name == f'content/display/{m.id}.svg' or name.startswith(f'content/presets/{m.id}/') or
+                       (m.kind == 'sample' and name.startswith(samples))}
+            if m.kind == 'sample':
+                for name in [n for n in prepared if n.startswith(samples)]:
+                    del prepared[name]
             data = loadable.with_content(read(Path(directory) / f'{m.id}{loadable.EXTENSION}'), content)
             files[f"{chosen['folder']}/{m.id}{loadable.EXTENSION}".split('/', 2)[2]] = data
     if files:

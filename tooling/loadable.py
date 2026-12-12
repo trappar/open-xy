@@ -30,12 +30,13 @@ TEMPLATE = 'loadable.cpp.in'
 EXPORTS = json.loads((ROOT / 'sdk/abi/exports.json').read_text(encoding='utf-8'))
 ABI_MAJOR, ABI_MINOR = EXPORTS['abi']
 EXPORT_NAMES = tuple(EXPORTS['exports'])
-BASE_EXPORTS = 7  # ABI 1.0's; the rest (1.1) are players.cpp's, present only with the players service
+BASE_EXPORTS = 7  # ABI 1.0's; the rest are weak: 1.1 players.cpp's, 1.2 the sample adapter's (present only with their services)
 MAGIC, STANDARD, DEVICE = b'XYMD', 3, b'OPXY'
 KIND_SYNTH = 1
 KIND_EFFECT = 2  # a send effect (feasibility, trappar/open-xy#36): registered in the effect table
+KIND_SAMPLE = 3  # a sample engine forking the sampler (feasibility, trappar/open-xy#36): its samples served from CONT
 KIND_PLAYER = 5  # a note player (feasibility, trappar/open-xy#36): a GUI part only, in the players table
-KINDS = (KIND_SYNTH, KIND_EFFECT, KIND_PLAYER)
+KINDS = (KIND_SYNTH, KIND_EFFECT, KIND_SAMPLE, KIND_PLAYER)
 STOCK_OS = 0x00010201  # the one stock OS a part built here may call (draft 1 implementation choice)
 # magic standard header-bytes file-bytes crc abi-major abi-minor device stock-os kind id version flags
 # section-count section-table
@@ -89,6 +90,9 @@ REQUEST_SECTIONS = (('.oxl_voices', VOICES), ('.oxl_shared', SHARED))
 ENTRIES = ('factory', 'parameter_name')  # the audio part's entry table (draft 1 implementation choice)
 # An effect's: fx_object.cpp.in's factory (constructs in place in stock's 480-byte slot) and names.
 FX_ENTRIES = ('fx_factory', 'fx_parameter_name')
+# A sample engine's: the voice adapter's factory (index, track) and names, and sample_engine(number), which gives the
+# part its engine number (the sample services look it up by number) before its factory is used.
+SAMPLE_ENTRIES = ('factory', 'parameter_name', 'sample_engine')
 # A player's GUI part (player_object.cpp.in, loaded variant: adapters.generate_player_object): one entry,
 # player_load(type), which sets the type the index gives it and answers its Player record.
 PLAYER_ENTRIES = ('player_load',)
@@ -171,7 +175,8 @@ def loaded(m):
 
 def is_body(m, step):
     """A loadable machine's objects that make its audio part instead of the base."""
-    return loaded(m) and m.kind != 'player' and (step in ('voice', 'fx_object') or step.startswith(('source:', 'native:')))
+    return loaded(m) and m.kind != 'player' and (step in ('voice', 'fx_object', 'sample_voice') or
+                                                  step.startswith(('source:', 'native:')))
 
 
 def is_gui_part(m, step):
@@ -197,8 +202,10 @@ def disqualified(m):
         return effect_disqualified(m)
     if m.kind == 'player':
         return player_disqualified(m)
+    if m.kind == 'sample':
+        return sample_disqualified(m)
     if m.kind != 'synth':
-        return 'not a synth, a send effect or a note player'
+        return 'not a synth, a sample engine, a send effect or a note player'
     definition = m.definition
     if definition['resources'].get('trackControl'):
         return 'a track control service (resources.trackControl)'
@@ -234,6 +241,25 @@ def effect_disqualified(m):
     return None
 
 
+# The sample services that link a per-machine callback the base calls (sample_machines.hpp): not carried yet.
+SAMPLE_OPTIONS = ('padSettings', 'drumControls', 'sliceTiming', 'sampleAnalysis')
+
+
+def sample_disqualified(m):
+    """Why a sample engine cannot be loadable (feasibility, trappar/open-xy#36): one forking the drum sampler,
+    or declaring a sample service with callbacks (pad settings, drum controls, slice timing, analysis). Its own
+    screen and stockShift are not carried yet: the stock sampler page stands in, as when it has none."""
+    from . import audio_telemetry
+    if m.sample_page != 2:
+        return 'it forks the drum sampler (only the sampler is carried yet)'
+    used = [k for k in SAMPLE_OPTIONS if m.definition['resources'].get(k)]
+    if used:
+        return 'a sample service with callbacks (' + ', '.join(used) + ')'
+    if audio_telemetry.users([m]):
+        return 'its own audio on screen (the audio transport service)'
+    return None
+
+
 # The player options that link a service the base calls per player (players.hpp): not carried yet.
 PLAYER_OPTIONS = ('trackInstrument', 'controlUpdates', 'lifecycle', 'saveShift', 'shiftButtons', 'projectState',
                   'projectStateBytes', 'stateExtraBytes', 'patternLoop', 'globalState', 'encoderTurns', 'runAfterReset',
@@ -256,11 +282,11 @@ def player_disqualified(m):
 
 
 def kind_of(m):
-    return {'effect': KIND_EFFECT, 'player': KIND_PLAYER}.get(m.kind, KIND_SYNTH)
+    return {'effect': KIND_EFFECT, 'player': KIND_PLAYER, 'sample': KIND_SAMPLE}.get(m.kind, KIND_SYNTH)
 
 
 def entries_of(m):
-    return {'effect': FX_ENTRIES, 'player': PLAYER_ENTRIES}.get(m.kind, ENTRIES)
+    return {'effect': FX_ENTRIES, 'player': PLAYER_ENTRIES, 'sample': SAMPLE_ENTRIES}.get(m.kind, ENTRIES)
 
 
 def check_imports(m, bodies, part='audio'):
@@ -1105,7 +1131,7 @@ def parse_index(data, slots=SLOTS):
         if not line:
             continue
         tokens = re.split(rb'[ \t]+', line)
-        kind = tokens[4].decode('latin-1') if len(tokens) == 5 and tokens[4] in (b'effect', b'player') else None
+        kind = tokens[4].decode('latin-1') if len(tokens) == 5 and tokens[4] in (b'effect', b'player', b'sample') else None
         if kind:
             tokens = tokens[:4]
         if len(tokens) != 4 or not ID.fullmatch(tokens[0].decode('latin-1')) or tokens[3] not in (b'on', b'off') or \
@@ -1125,7 +1151,7 @@ def parse_index(data, slots=SLOTS):
 
 
 def write_index(lines):
-    """machines.txt from (id, engine, page, enabled[, 'effect' | 'player']) rows."""
+    """machines.txt from (id, engine, page, enabled[, 'effect' | 'player' | 'sample']) rows."""
     text = ''.join(f'{id} {engine} {page} {"on" if on else "off"}{"".join(" " + k for k in kind)}\n'
                    for id, engine, page, on, *kind in lines)
     require(parse_index(text.encode('ascii'))[1] == [], 'Malformed index')
@@ -1147,7 +1173,9 @@ def gui_requests(m):
 def pack_machine(m, part, gui=None):
     """A machine's file from its linked audio part and, when given, its GUI part (CONT
     added by the package)."""
-    sections = [(b'IDNT', encode_idnt(m.native_name)), (b'DESC', encode_desc(m.definition, artwork=artwork(m) if gui else None)),
+    # Record word 2: 1 for an engine that receives samples (registration.hpp Record.flag).
+    sections = [(b'IDNT', encode_idnt(m.native_name)),
+                (b'DESC', encode_desc(m.definition, int(m.kind == 'sample'), artwork=artwork(m) if gui else None)),
                 (b'REQS', encode_reqs(part['requests'], gui=gui_requests(m) if gui else ())),
                 (b'NEED', encode_strings(needs(m, part))), *([(b'GUIP', encode_part(gui))] if gui else []),
                 (b'AUDP', encode_part(part)),

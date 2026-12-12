@@ -1193,6 +1193,7 @@ def sample_refusal(prefix, stereo):
 
 
 def generate_sample_voice(directory, m, benchmark=False):
+    from . import loadable
     resources = m.definition['resources']
     values = dict(PREFIX=m.prefix, NAMESPACE=m.definition['id'], NAME=m.native_name,
                   LABELS=stock_labels(m), CAPACITY=resources['voiceCapacity'],
@@ -1208,6 +1209,11 @@ def generate_sample_voice(directory, m, benchmark=False):
     refusing = resources['voiceCapacity'] < STOCK_VOICES
     values['REFUSED'] = 'refused()' if refusing else 'nullptr'
     values['REFUSAL_DEFINITIONS'] = sample_refusal(m.prefix, values['STEREO']) if refusing else ''
+    # A loadable engine's number comes from the device's index: the runtime gives it to the part
+    # (entry sample_engine, tooling/loadable.py SAMPLE_ENTRIES) before its factory is used.
+    values['ENGINE_ID'] = ('loaded_engine' if loadable.loaded(m) else
+                           f'static_cast<opxy::u32>(reinterpret_cast<__UINTPTR_TYPE__>({m.prefix}_engine_id))')
+    values['LOADED'] = int(bool(loadable.loaded(m)))
     path = expand('sample_voice.cpp.in', values, Path(directory) / f'sample_voice_{m.prefix}.cpp')
     return append_callback(path, m) if benchmark else path
 

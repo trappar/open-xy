@@ -14,9 +14,19 @@ extern "C" {
 void* @PREFIX@_factory(opxy::u32, opxy::u32) __asm__("@PREFIX@_factory");
 const char* @PREFIX@_parameter_name(opxy::u32) __asm__("@PREFIX@_parameter_name");
 extern const char @PREFIX@_name[] __asm__("@PREFIX@_name");
+#if @LOADED@
+// A loadable engine's number, from the device's index: the runtime sets it before the factory is used
+// (loadable.cpp.in; feasibility, trappar/open-xy#36).
+void @PREFIX@_sample_engine(opxy::u32) __asm__("@PREFIX@_sample_engine");
+#else
 // The engine ID: an absolute symbol the linker supplies.
 extern const char @PREFIX@_engine_id[] __asm__("@PREFIX@_engine_id");
+#endif
 }
+#if @LOADED@
+static opxy::u32 loaded_engine;
+void @PREFIX@_sample_engine(opxy::u32 engine) { loaded_engine = engine; }
+#endif
 using Voice = @NAMESPACE@::Voice;
 struct Slot {
     const void* const* vtable;
@@ -40,7 +50,7 @@ static void clear_owner(Slot* slot) {
 }
 static_assert(__builtin_offsetof(Slot, voice) == 4, "Native header offset mismatch");
 static const opxy::u32* const increments = reinterpret_cast<const opxy::u32*>(opxy::platform::kPitchIncrements);
-static opxy::u32 engine_id() { return static_cast<opxy::u32>(reinterpret_cast<__UINTPTR_TYPE__>(@PREFIX@_engine_id)); }
+static opxy::u32 engine_id() { return @ENGINE_ID@; }
 static const void* published_sample() {
     return *reinterpret_cast<const void* const volatile*>(opxy::platform::kCurrentSample);
 }

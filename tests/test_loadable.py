@@ -117,7 +117,7 @@ class File(unittest.TestCase):
         cases = {
             2: good[:40], 3: good[:-4], 4: bytes(bad_crc), 5: synthetic_file(standard=4),
             6: synthetic_file(abi=(L.ABI_MAJOR + 1, 0)), 7: synthetic_file(abi=(L.ABI_MAJOR, L.ABI_MINOR + 1)),
-            8: synthetic_file(device=b'OPZZ'), 9: synthetic_file(stock_os=0x00010205), 10: synthetic_file(kind=3),
+            8: synthetic_file(device=b'OPZZ'), 9: synthetic_file(stock_os=0x00010205), 10: synthetic_file(kind=4),
             11: synthetic_file(id='karplus'), 12: synthetic_file(drop=(b'REQS',)),
             13: synthetic_file(synthetic_part() | dict(align=16)),
             14: synthetic_file(synthetic_part([(22, L.WORD, L.BASE_PART, 0, 0)])),
@@ -341,6 +341,16 @@ class Glue(unittest.TestCase):
         from tooling.pipeline import config
         profile = config()
         sites = {int(p['address'], 16): p for p in profile['patches'] if p.get('service') == 'loadable'}
+        # The WAV reader's file calls (feasibility, trappar/open-xy#36): a sample engine's samples served from its file.
+        from tooling.firmware import absolute_target
+        reader = {0x8d4fda5c: ('sdk_loader_sample_open', 0x8fed0348),
+                  **{a: ('sdk_loader_sample_read', 0x8fed05bc) for a in (0x8d4fd7a0, 0x8d4fd7e2, 0x8d4fd80a)},
+                  0x8d4fd85a: ('sdk_loader_sample_seek', 0x8fed06cc),
+                  **{a: ('sdk_loader_sample_close', 0x8fed00ae) for a in (0x8d4fd898, 0x8d4fd940, 0x8d4fdac4)}}
+        for site, (symbol, target) in reader.items():
+            patch = sites.pop(site)
+            self.assertEqual((patch['kind'], patch['symbol'], patch['call'], patch['length']), ('hook', symbol, True, 8))
+            self.assertEqual(absolute_target(bytes.fromhex(patch['before'])), target)
         self.assertEqual(sorted(sites), [0x8d4e0a2c, 0x8d57c87a, 0x8d5b1324])
         # The effect list's insert (feasibility, trappar/open-xy#36): stock's 8d5bd928 through the runtime.
         fx = sites.pop(0x8d4e0a2c)
@@ -677,7 +687,7 @@ class OnDemand(unittest.TestCase):
         hook = body('void sdk_loader_engine(void* object, u32 track, u32 number, u32 extra, u32 more) {')
         self.assertIn('(kJobs)(0, 0, &residency_job, 0);', hook)
         self.assertNotIn('load(', hook)
-        for head in ('void* factory_of(u32 k, u32 index) {', 'int proxy_render(void* self'):
+        for head in ('void* factory_of(u32 k, u32 index, u32 track) {', 'int proxy_render(void* self'):
             self.assertNotIn('load(', body(head))
             self.assertNotIn('file_', body(head))
         # A render's bookkeeping (clock, peak scan, the audio word) runs on a slot's first
@@ -697,7 +707,7 @@ class OnDemand(unittest.TestCase):
         self.assertLess(unload.index('++s.generation;'), unload.index('STI'))
         self.assertLess(unload.index('STI'), unload.index('release(sdram, s.at);'))
         # Stock only ever holds a proxy, which calls a part only while its generation is current.
-        self.assertIn('return &proxies[i];', body('void* factory_of(u32 k, u32 index) {'))
+        self.assertIn('return &proxies[i];', body('void* factory_of(u32 k, u32 index, u32 track) {'))
         self.assertIn('slots[t.slot].generation == t.generation ? t.object : nullptr;', body('void* live(u32 i) {'))
         self.assertEqual(text.count('reinterpret_cast<const void*>(&forward<'), 7)
         # The audio role answers parameter names from the descriptor, never from a part.

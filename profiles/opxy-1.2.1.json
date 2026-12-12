@@ -5614,6 +5614,94 @@
       "symbol": "sdk_loader_fx_list",
       "call": true,
       "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), open: newlib fopen(path, \"rb\") of the WAV reader (8d4fda30, sample_reader.cpp)",
+      "address": "0x8d4fda5c",
+      "file_offset": "0x134cb8",
+      "length": 8,
+      "before": "00deed8f48030000",
+      "symbol": "sdk_loader_sample_open",
+      "call": true,
+      "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), read: newlib fread in dr_wav's read callback (8d4fd780), first call",
+      "address": "0x8d4fd7a0",
+      "file_offset": "0x1349fc",
+      "length": 8,
+      "before": "00deed8fbc050000",
+      "symbol": "sdk_loader_sample_read",
+      "call": true,
+      "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), read: newlib fread in dr_wav's read callback (8d4fd780), second call",
+      "address": "0x8d4fd7e2",
+      "file_offset": "0x134a3e",
+      "length": 8,
+      "before": "00deed8fbc050000",
+      "symbol": "sdk_loader_sample_read",
+      "call": true,
+      "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), read: newlib fread in dr_wav's read callback (8d4fd780), third call",
+      "address": "0x8d4fd80a",
+      "file_offset": "0x134a66",
+      "length": 8,
+      "before": "00deed8fbc050000",
+      "symbol": "sdk_loader_sample_read",
+      "call": true,
+      "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), seek: newlib fseek in dr_wav's seek callback (8d4fd830)",
+      "address": "0x8d4fd85a",
+      "file_offset": "0x134ab6",
+      "length": 8,
+      "before": "00deed8fcc060000",
+      "symbol": "sdk_loader_sample_seek",
+      "call": true,
+      "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), close: newlib fclose in the WAV reader's destructor (8d4fd870)",
+      "address": "0x8d4fd898",
+      "file_offset": "0x134af4",
+      "length": 8,
+      "before": "00deed8fae000000",
+      "symbol": "sdk_loader_sample_close",
+      "call": true,
+      "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), close: newlib fclose in the WAV reader's close (8d4fd914)",
+      "address": "0x8d4fd940",
+      "file_offset": "0x134b9c",
+      "length": 8,
+      "before": "00deed8fae000000",
+      "symbol": "sdk_loader_sample_close",
+      "call": true,
+      "service": "loadable"
+    },
+    {
+      "kind": "hook",
+      "name": "Sample bodies from a sample engine's file (feasibility), close: newlib fclose when dr_wav refuses the file (8d4fda30)",
+      "address": "0x8d4fdac4",
+      "file_offset": "0x134d20",
+      "length": 8,
+      "before": "00deed8fae000000",
+      "symbol": "sdk_loader_sample_close",
+      "call": true,
+      "service": "loadable"
     }
   ],
   "compiler": "bfin-elf-gcc 8.0.0 (deanm1278/blackfin-plus-gnu e4408a1) + toolchain/gcc patches",
