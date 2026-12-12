@@ -333,9 +333,20 @@ class DeviceTransferTests(unittest.TestCase):
             transfer.push(device, self.files(), self.temp / 'record')
         self.assertEqual(device.get('/os.ldr'), b'old os')
 
+    def test_push_takes_machine_files_and_leaves_an_unchanged_os(self):
+        # A loadable synth rebuilt: only its machine file changed, so only it is written.
+        candidate(self.source, {'open-xy/machines/mine.xymod': b'new part', 'open-xy/machines/machines.txt': b'mine'})
+        device = FakeDevice({'/os.ldr': b'new os', '/content/op1_factory.json': b'{}',
+                             '/content/display/mine.svg': b'<svg/>', '/open-xy/machines/mine.xymod': b'old part',
+                             '/open-xy/machines/machines.txt': b'mine'})
+        report = transfer.push(device, self.files(), self.temp / 'record')
+        self.assertTrue(report['complete'])
+        self.assertEqual(device.get('/open-xy/machines/mine.xymod'), b'new part')
+        self.assertEqual([w for w in device.writes], ['mine.xymod'])
+
     def test_source_must_be_laid_out_like_the_device(self):
         candidate(self.source, {'manifest.json': b'{}'})
-        with self.assertRaisesRegex(ValueError, 'only os.ldr and content/ at the top\\): manifest.json'):
+        with self.assertRaisesRegex(ValueError, 'only os.ldr, content/ and open-xy/ at the top\\): manifest.json'):
             transfer.source_files(self.source)
 
     def test_only_symlinks_and_junctions_count_as_links(self):
