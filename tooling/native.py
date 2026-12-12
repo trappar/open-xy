@@ -27,7 +27,7 @@ from . import audio_telemetry, benchmark, data_moves, extensions, hot_code, l2_e
 from .adapters import (kit_controls, model_edit, pad_mix, player_buttons, player_instrument, player_lifecycle, player_turns, player_global_state, player_pattern_loop, player_run_after_reset, player_project_state, player_project_bytes, player_state_extra, played_pad, aux_preset_files, catalog_entry,
                        check_aux_presets, check_track_controls, generate_control, generate_display, generate_fx_object,
                        generate_player_object, generate_registration, generate_registration_stock, generate_sample_voice,
-                       generate_screen, generate_screen_order, generate_voice, preset_files, track_control)
+                       generate_screen, generate_screen_order, generate_voice, generate_loaded_voice, preset_files, track_control)
 from .contributors import validate_source_boundary
 from .definitions import PLAYER_TIMED_STEP_SDK, device_identity as declares_device_identity, extended_display, paged, shift_parameters, synth_shift
 from .firmware import active_services, assemble, hook_instruction, hook_symbol, hook_target, patch_active
@@ -1331,6 +1331,10 @@ PLACED_SCRIPT = 'module-placed.ld'
 def audio_slots(m):
     """Machine `m`'s method table symbol and the offsets of its audio slots: the functions stock calls for it
     every block (render, an effect's process, a player's audio calls)."""
+    if m.kind == 'synth' and loadable.loaded(m):
+        # A loaded synth's part has no method table (ABI 2.0): its callback table's render word
+        # (loaded_voice.cpp.in, tooling/l2_hot.py LOADED_VTABLE).
+        return f'{m.prefix}_audio', l2_hot.LOADED_VTABLE[1]
     table, slot = {'effect': (f'_{m.prefix}_fx_vtable', 0x10),
                    'player': (f'_{m.prefix}_player_vtable', 0x14),
                    'drum': (f'_{m.prefix}_vtable', 12)}.get(m.kind, (f'_{m.prefix}_vtable', 8))
@@ -1518,8 +1522,9 @@ def adapter_source(folder, m, step, sweep, services, memory=voice_heap.STANDARD)
         return folder / 'display_binding.cpp'
     # A loadable synth's file imports only the export table (tooling/loadable.py): no sweep, no idle cut.
     loaded = loadable.loaded(m)
-    return {'voice': lambda: generate_voice(folder, m, sweep and not loaded, idle='idle' in services and not loaded,
-                                            memory=memory),
+    # A loaded synth's voice unit is only its engine's entries: the base holds its voice pool (loaded_voices.hpp).
+    return {'voice': lambda: generate_loaded_voice(folder, m) if loaded else
+                     generate_voice(folder, m, sweep, idle='idle' in services, memory=memory),
             'display': display_unit,
             'screen': lambda: generate_screen(folder, m),
             'fx_object': lambda: generate_fx_object(folder, m, benchmark=True, idle='idle' in services,

@@ -142,10 +142,7 @@ def generate_voice(directory, m, sweep=False, idle=False, memory=STANDARD):
     values = dict(voice_values(m.definition), SWEEP_DECLARATIONS=declarations, SWEEP_CONTROLS=controls,
                   SHIFT_ROW=shift_row,
                   PREFIX=m.prefix, NAME=m.native_name, LABELS=stock_labels(m),
-                  CAPACITY=m.definition['resources']['voiceCapacity'],
-                  # A loadable synth's voices and shared state are request blocks (tooling/loadable.py).
-                  VOICES_SECTION=' __attribute__((section(".bss.~oxl_voices")))' if getattr(m, 'loadable', False) else '',
-                  SHARED_SECTION=' __attribute__((section(".bss.~oxl_shared")))' if getattr(m, 'loadable', False) else '')
+                  CAPACITY=m.definition['resources']['voiceCapacity'])
     values.pop('PEAK')
     values.pop('RELEASE_CALLBACK')
     # Where a synth's voices live: module memory, or a heap arena for a large pool (voice_heap.py).
@@ -154,17 +151,13 @@ def generate_voice(directory, m, sweep=False, idle=False, memory=STANDARD):
     values.update(track_stage.adapter_values(m, bool(synth_shift(m.definition))))
     release = m.definition['resources'].get('releaseCallback', 0)
     values.update(RELEASE_METHOD=f'{m.prefix}_release' if release else 'noop',
+                  RELEASE_FLAG='true' if release else 'false',
+                  RELEASE_CALL=f"{m.definition['id']}::release({values['VOICE_OF_SLOT']}, shared, owner);" if release else '',
                   RELEASE_FUNCTION=f'''int {m.prefix}_release(void* self) {{
-    Handle* handle = static_cast<Handle*>(self);
-    if (Slot* slot = held(handle))
-        {m.definition['id']}::release({values['VOICE_OF_HELD']}, shared, slot->owner);
-    else if (pending(handle) || handle->wants) handle->released = 1;
+    sdk_pool.note_release(static_cast<Handle*>(self));
     return 0;
 }}
 ''' if release else '')
-    values.update(RELEASE_STATE=', released' if release else '',
-                  RELEASE_CLEAR='    handle->released = 0;' if release else '',
-                  RELEASE_PENDING=f"    if (handle->released) {m.definition['id']}::release({values['VOICE_OF_SLOT']}, shared, id);" if release else '')
     # Expand to the original mono text when omitted, preserving its native code.
     values.update(OUTPUT_FRAMES='opxy::block_frames' if values['CHANNELS'] == 1 else '2 * opxy::block_frames',
                   STEREO_METHOD='zero' if values['CHANNELS'] == 1 else 'stereo',
@@ -200,6 +193,22 @@ def generate_voice(directory, m, sweep=False, idle=False, memory=STANDARD):
     return append_callback(path, m) if m.kind == 'drum' else path
 
 
+def generate_loaded_voice(directory, m):
+    """A loaded synth's audio part's entries (ABI 2.0, loaded_voice.cpp.in): its engine's
+    callbacks behind the frozen C signatures the base's voice pool calls
+    (loaded_voices.hpp); the pool itself is the base's."""
+    release = m.definition['resources'].get('releaseCallback', 0)
+    values = dict(voice_values(m.definition), PREFIX=m.prefix,
+                  RELEASE_FUNCTION=f'''static void release(void* voice, void* shared, opxy::u32 owner) {{
+    {m.definition['id']}::release(voice_of(voice), shared_of(shared), owner);
+}}
+''' if release else '',
+                  RELEASE_ENTRY='reinterpret_cast<const void*>(&release)' if release else 'nullptr')
+    for key in ('PEAK', 'CHANNELS', 'RELEASE_CALLBACK'):
+        values.pop(key)
+    return expand('loaded_voice.cpp.in', values, Path(directory) / 'voice.cpp')
+
+
 # The idle cut's pieces of the synth voice adapter (voice.cpp.in), in builds with idle.
 VOICE_IDLE = {
     'IDLE_INCLUDE': '#include "idle_cut.hpp"\n#include "settles.hpp"\n',
@@ -227,7 +236,7 @@ template <> struct IdleLinks<true> {
 ''',
     'IDLE_SETTLED': '''// The idle cut's question (idle_cut.cpp): whether the voice may go.
 static int @PREFIX@_settled(void* self) {
-    const Slot* slot = held(static_cast<Handle*>(self));
+    const Slot* slot = sdk_pool.held(static_cast<Handle*>(self));
     return slot && !slot->next && slot->idle;
 }
 ''',
@@ -335,24 +344,9 @@ SHIFT_ROW = '''#include "synth_shift.hpp"
 static const opxy::u8 kShiftDefaults[8] = {{{defaults}}};
 static const opxy::u8 kShiftTops[8] = {{{tops}}};
 static const opxy::u32 kShiftBuckets[8] = {{{buckets}}};
-// The row's eight words as render receives them, from the track record's words 36 and
-// 37. A word without the mark that isn't 0 is a step-lock handle stock's lock pass has
-// just written there, which the SDK replaces with the step's row before the note
-// starts (synth_controls.cpp sdk_synth_shift_play): the voice keeps playing the last
-// row it read until then.
+// The row's eight words as render receives them (synth_shift.hpp play).
 static void shift_words(const opxy::i32* record, opxy::i32* out, opxy::i32* kept) {{
-    namespace row = opxy::platform::synth_shift;
-    opxy::i32 words[2];
-    for (opxy::u32 w = 0; w < 2; ++w) {{
-        words[w] = record[row::kFirstWord + w];
-        if (words[w] & row::kMark) kept[w] = words[w];
-        else if (words[w]) words[w] = kept[w];
-    }}
-    for (opxy::u32 i = 0; i < row::kEntries; ++i) {{
-        opxy::u32 field = row::field(words[i / row::kPerWord], i, kShiftDefaults);
-        if (field > kShiftTops[i]) field = kShiftTops[i];
-        out[i] = kShiftBuckets[i] ? row::choice(field, kShiftBuckets[i]) : kShiftTops[i] ? row::amount(field) : 0;
-    }}
+    opxy::platform::synth_shift::play(record, out, kept, kShiftDefaults, kShiftTops, kShiftBuckets);
 }}
 '''
 

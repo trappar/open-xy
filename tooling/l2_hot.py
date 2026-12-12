@@ -71,8 +71,13 @@ ENDS = ('rts', 'rti', 'jump', 'jump.l', 'jump.s', 'jump.x', 'raise')
 
 
 
-def audio_vtable(kind):
-    return AUDIO_VTABLES.get(kind, DEFAULT_VTABLE)
+# A loaded synth's audio part holds no method table (ABI 2.0): the base's voice pool calls
+# its callback table (loaded_voice.cpp.in), whose render word (+12) stock's every block reaches.
+LOADED_VTABLE = ('{}_audio', (12,))
+
+
+def audio_vtable(kind, loaded=False):
+    return LOADED_VTABLE if loaded and kind == 'synth' else AUDIO_VTABLES.get(kind, DEFAULT_VTABLE)
 
 
 # ---------------------------------------------------------------------------------------------- the objects
@@ -500,7 +505,7 @@ def entries(program, machines):
     location ((unit, name), {slot offset: target name})."""
     found, where = {}, {}
     for m in machines:
-        name, slots = audio_vtable(m.kind)
+        name, slots = audio_vtable(m.kind, bool(getattr(m, 'loadable', False)))
         name = name.format(m.prefix)
         units = [u for u in program.units.values() if name in u.blocks]
         if len(units) != 1:

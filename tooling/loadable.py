@@ -54,7 +54,7 @@ CRITICAL = 1 << 16
 # Each tag this standard version defines: (major, minor, critical).
 # GUIP is not critical: a runtime that does not read it shows the generic page instead. Nor
 # is L2PL: without it (or without the on-chip loader) the part runs from the heap.
-KNOWN = {b'IDNT': (1, 0, True), b'DESC': (1, 3, True), b'REQS': (1, 0, True), b'AUDP': (1, 0, True),
+KNOWN = {b'IDNT': (1, 0, True), b'DESC': (1, 4, True), b'REQS': (1, 0, True), b'AUDP': (1, 0, True),
          b'NEED': (1, 0, True), b'GUIP': (1, 0, False), b'CONT': (1, 0, False), b'META': (1, 0, False),
          b'SRCD': (1, 0, False), b'SUMS': (1, 0, False), b'L2PL': (1, 0, False)}
 # The runtime's side: the tags it reads and the majors it knows.
@@ -78,8 +78,25 @@ DESC_HEAD = struct.Struct('<8I')  # record-flag peak flags hide-pages parameters
 # DESC 1.2 appends two head words: the display record's offset in DESC and its bytes (0, 0: none).
 DESC_TAIL = struct.Struct('<2I')
 # DESC 1.3 appends four more: the track control record's offset and bytes, then the Shift
-# row record's (0, 0: none).
-DESC_MORE = struct.Struct('<4I')
+# row record's (0, 0: none); DESC 1.4 two more, the voice record's.
+DESC_MORE = struct.Struct('<6I')
+# The voice record (DESC 1.4, loaded_voices.hpp Shape): what the base's voice pool holds
+# for the synth's engine (ABI 2.0): the voice's bytes, alignment and zeroed prefix, the
+# voice capacity, the shared state's bytes and alignment.
+VOICE = struct.Struct('<6I')
+# The base's own bytes per loaded synth (loaded_voices.hpp Machine: its method table and voice
+# pool), which the runtime checks (loadable.cpp.in), so the memory figures are exact.
+MACHINE_BYTES = 3996
+
+
+def pool_bytes(voice):
+    """The heap block the audio role takes for a synth's pool, voices and shared state, from its
+    voice record (loaded_voices.hpp block_bytes)."""
+    voice_bytes, voice_align, _zeroed, capacity, shared, shared_align = voice
+    up = lambda value, align: -(-value // align) * align
+    voices = min(capacity, 27) + 1
+    shared_at = up(up(MACHINE_BYTES, voice_align) + voices * up(voice_bytes, voice_align), shared_align)
+    return shared_at + (shared or 4) + max(voice_align, shared_align, 4) - 1
 # Track control (DESC 1.3): saved bytes, the aux tracks it may take over (a bit per track
 # index), flags (CONTROL_FLAGS), the eight controls' defaults on an aux track (Q15 << 16).
 CONTROL = struct.Struct('<3I8i')
@@ -111,7 +128,10 @@ ROLE_AUDIO, ROLE_GUI = 1, 2
 VOICES, SHARED, DISPLAY_STATE = 1, 2, 3  # request purposes
 HAS_GUI_PART = 1  # header flag
 REQUEST_SECTIONS = (('.oxl_voices', VOICES), ('.oxl_shared', SHARED))
-ENTRIES = ('factory', 'parameter_name')  # the audio part's entry table (draft 1 implementation choice)
+# The audio part's entry table (ABI 2.0): its callback table (loaded_voices.hpp Audio:
+# initialize, start, destroy, render, release); the base holds the voice pool, method table
+# and storage.
+ENTRIES = ('audio',)
 GUI_ENTRIES = ('display_reset', 'display_render', 'display_validate')  # the GUI part's (display_binding.cpp)
 # Then, for a synth with track control, its callbacks (adapters.generate_control): reset and
 # control, and save and load when it keeps data with projects.
@@ -324,6 +344,7 @@ def generate(directory, machines, root, preload=False, disagree=None, l2=False, 
     offers = [*CAPABILITIES, *(SERVICE + s for s in sorted(services))]
     built = sum(1 for m in machines if not loaded(m))
     values = dict(DECLARATIONS='\n'.join(declarations), FOLDER=folder, ABI_MAJOR=ABI_MAJOR, ABI_MINOR=ABI_MINOR,
+                  MACHINE_BYTES=MACHINE_BYTES,
                   STOCK_OS=f'{STOCK_OS:#010x}', SLOTS=SLOTS, INDEX_BYTES=INDEX_BYTES, BUILT_ROWS=built + 1,
                   PRELOAD='true' if preload else 'false', DISAGREE=disagree or '', L2='true' if l2 else 'false',
                   ASSET=GENERIC_ASSET, MESSAGES=', '.join('"' + MESSAGES.get(r, 'did not load') + '"' for r in range(32)),
@@ -507,7 +528,8 @@ def link_part(directory, tools, execute, name, objects, symbols_elf, address, ro
     require(len(fixups) <= MAX_FIXUPS, f'{name}: too many fix-ups')
     offsets = [symbols[e]['value'] - address for e in entries]
     require(all(0 <= o < len(linked) and o % 2 == 0 for o in offsets), f'{name}: an entry outside its image')
-    return dict(image=bytes(image), linked=linked, bss=bss, align=max(align, LINE), symbols=symbols, fixups=fixups,
+    return dict(image=bytes(image), linked=linked, address=address, bss=bss, align=max(align, LINE), symbols=symbols,
+                fixups=fixups,
                 imports=imports, requests=[(p, n, a) for p, _s, n, a in blocks], block_starts=[s for _p, s, _n, _a in blocks],
                 entries=offsets)
 
@@ -525,7 +547,7 @@ def encode_idnt(name, author='', licence='', home=''):
     return pad4(out)
 
 
-def encode_desc(definition, record_flag=0, artwork=None):
+def encode_desc(definition, record_flag=0, artwork=None, voice=None):
     """DESC 1.2: the record's flag, the output peak, flags (1 stereo, 2 release callback,
     4 press, 8 paged), the hidden-pages mask, the display record's place, then a PARAMETER
     record per parameter, the pool of enum choices and (with `artwork`, (ID stem, file
@@ -555,12 +577,14 @@ def encode_desc(definition, record_flag=0, artwork=None):
     body = records + b''.join(pool)
     display = encode_display(resources['display'], *artwork) if artwork and resources.get('display') else b''
     control, shift = encode_control(definition), encode_shift(definition)
+    voice = VOICE.pack(*voice) if voice else b''
     at = head + len(body) + len(display)
     return DESC_HEAD.pack(record_flag, resources.get('outputPeakQ31', 0) & 0xffffffff, flags, mask, len(parameters),
                           head, PARAMETER.size, len(pool)) + \
         DESC_TAIL.pack(head + len(body) if display else 0, len(display)) + \
-        DESC_MORE.pack(at if control else 0, len(control), at + len(control) if shift else 0, len(shift)) + \
-        body + display + control + shift
+        DESC_MORE.pack(at if control else 0, len(control), at + len(control) if shift else 0, len(shift),
+                       at + len(control) + len(shift) if voice else 0, len(voice)) + \
+        body + display + control + shift + voice
 
 
 def encode_control(definition):
@@ -643,14 +667,15 @@ def decode_desc(data):
         parameters.append(dict(label=label.rstrip(b'\0').decode('utf-8'), next=following, steps=steps, lfo=lfo,
                                flags=pflags, choices=pool[first:first + n]))
     return dict(record_flag=flag, peak=peak, flags=flags, hide_pages=mask, parameters=parameters,
-                display=display_of(data)[0], control=desc_record(data, 0, CONTROL), shift=desc_record(data, 1, SHIFT))
+                display=display_of(data)[0], control=desc_record(data, 0, CONTROL), shift=desc_record(data, 1, SHIFT),
+                voice=desc_record(data, 2, VOICE))
 
 
 def desc_record(data, which, record):
-    """DESC 1.3's track control (0) or Shift row (1) record, unpacked, or None, with the checks
-    the GUI role makes (loadable.cpp.in desc_record)."""
+    """DESC's track control (0) or Shift row (1) record (1.3), or voice record (2, 1.4),
+    unpacked, or None, with the checks the runtime makes (loadable.cpp.in desc_record)."""
     head = DESC_HEAD.unpack_from(data)[5]
-    if head < DESC_HEAD.size + DESC_TAIL.size + DESC_MORE.size:
+    if head < DESC_HEAD.size + DESC_TAIL.size + 8 * (which + 1):
         return None
     at, size = struct.unpack_from('<2I', data, DESC_HEAD.size + DESC_TAIL.size + 8 * which)
     if not at or size < record.size or at % 4 or at < head or at > len(data) or size > len(data) - at:
@@ -797,7 +822,19 @@ def desc_valid(desc):
         first, n = struct.unpack_from('<HH', r, 20)
         if r[15] or r[16] > 7 or r[18] > 3 or first + n > choices or (r[19] & ENUM and not n):
             return False
-    return all(desc[head + stride * count + LABEL * c + 15] == 0 for c in range(choices))
+    return all(desc[head + stride * count + LABEL * c + 15] == 0 for c in range(choices)) and voice_valid(desc)
+
+
+def voice_valid(desc):
+    """DESC 1.4's voice record, as the device checks it (loaded_voices.hpp valid): present,
+    alignments powers of two up to 4 KiB, a voice of whole words with its zeroed prefix
+    inside it, a capacity of 1-256."""
+    record = desc_record(desc, 2, VOICE)
+    if record is None:
+        return False
+    voice, voice_align, zeroed, capacity, shared, shared_align = record
+    return power_of_two(voice_align, 1, MAX_ALIGN) and power_of_two(shared_align, 1, MAX_ALIGN) and \
+        0 < voice < 1 << 20 and voice % 4 == 0 and zeroed <= voice and 1 <= capacity <= 256 and shared < 1 << 24
 
 
 GUI_READS = (b'SUMS', b'IDNT', b'DESC', b'REQS', b'NEED', b'GUIP')  # what the GUI role reads of a file
@@ -1137,10 +1174,26 @@ def decode_l2pl(data, at):
                 entries=[(at + w, at + o, x) for w, o, x in entries], patches=sorted(patches), addresses=addresses)
 
 
-def pack_machine(m, part, gui=None, l2=None):
+def voice_record(m, part):
+    """The descriptor's voice record (VOICE) for a synth's linked audio part: its declared
+    voice and shared sizes and capacity, and what its voice unit computes from the compiled
+    types (loaded_voice.cpp.in voice_layout): the voice's zeroed prefix and the shared
+    state's alignment."""
+    resources = m.definition['resources']
+    symbol = part['symbols'].get(f'{m.prefix}_voice_layout')
+    require(symbol is not None, f'{m.id}: its audio part has no voice layout')
+    zeroed, shared_align = struct.unpack_from('<2I', part['linked'], symbol['value'] - part['address'])
+    return (resources['voiceBytes'], resources['voiceAlignment'], zeroed, resources['voiceCapacity'],
+            resources['sharedBytes'], shared_align)
+
+
+def pack_machine(m, part, gui=None, l2=None, voice=None):
     """A machine's file from its linked audio part and, when given, its GUI part and its
-    on-chip-loader blob (L2PL, encode_l2pl) (CONT added by the package)."""
-    sections = [(b'IDNT', encode_idnt(m.native_name)), (b'DESC', encode_desc(m.definition, artwork=artwork(m) if gui else None)),
+    on-chip-loader blob (L2PL, encode_l2pl) (CONT added by the package). `voice`: the voice
+    record, else the linked part's (voice_record)."""
+    sections = [(b'IDNT', encode_idnt(m.native_name)),
+                (b'DESC', encode_desc(m.definition, artwork=artwork(m) if gui else None,
+                                      voice=voice or voice_record(m, part))),
                 # The GUI part's own blocks first (a display drawing on the voice unit links its voice
                 # array and shared state), in its link's order, which its fix-ups index; then the display state.
                 (b'REQS', encode_reqs(part['requests'], gui=[*gui['requests'], *gui_requests(m)] if gui else ())),
@@ -1183,7 +1236,8 @@ def link_body(directory, tools, execute, m, objects, address, room, exports, gui
     summary = dict(image_bytes=len(part['image']), bss_bytes=part['bss'], align=part['align'],
                    requests=[dict(purpose=p, bytes=n, align=a) for p, n, a in part['requests']],
                    imports=[EXPORT_NAMES[i] for i in part['imports']], file_bytes=len(data),
-                   fixups=len(part['fixups']), used_bytes=placed['end'] - address)
+                   fixups=len(part['fixups']), used_bytes=placed['end'] - address,
+                   pool_bytes=pool_bytes(voice_record(m, part)))
     if l2_report:
         summary['l2'] = l2_report
     if gui:

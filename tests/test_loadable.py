@@ -12,6 +12,8 @@ from tooling import loadable, startup
 
 L = loadable
 EXPORTS = [0x8d000100 + 0x10 * k for k in range(len(L.EXPORT_NAMES))]
+# A voice record (DESC 1.4): 16-byte voices, 4-aligned, all zeroed, capacity 2, no shared state.
+VOICE = (16, 4, 16, 2, 0, 4)
 
 
 def machine(id='sift', is_loadable=True, resources=None):
@@ -37,7 +39,7 @@ def synthetic_part(fixups=None, imports=(L.EXPORT_NAMES.index('_memset'),)):
 
 def synthetic_file(part=None, id='sift', drop=(), need=('memory.shared',), extra=(), **header):
     part = part or synthetic_part()
-    sections = [(b'IDNT', L.encode_idnt('Sift', 'someone', 'MIT')), (b'DESC', L.encode_desc(machine().definition)),
+    sections = [(b'IDNT', L.encode_idnt('Sift', 'someone', 'MIT')), (b'DESC', L.encode_desc(machine().definition, voice=VOICE)),
                 (b'REQS', L.encode_reqs(part['requests'])), (b'NEED', L.encode_strings(need)),
                 (b'AUDP', L.encode_part(part)), (b'CONT', L.encode_cont({})), (b'META', L.encode_meta({'tags': 'bass'}))]
     return L.pack(id, [s for s in sections if s[0] not in drop] + list(extra), **header)
@@ -63,7 +65,7 @@ def gui_file(gui=None, display=DISPLAY, artwork=ARTWORK, state=True, guip_word=N
     definition['resources'] = dict(definition['resources'], display=display)
     part = synthetic_part()
     gui = gui or gui_part()
-    sections = [(b'IDNT', L.encode_idnt('Sift')), (b'DESC', L.encode_desc(definition, artwork=artwork)),
+    sections = [(b'IDNT', L.encode_idnt('Sift')), (b'DESC', L.encode_desc(definition, artwork=artwork, voice=VOICE)),
                 (b'REQS', L.encode_reqs(part['requests'], gui=[(L.DISPLAY_STATE, 12, 4)] if state else [])),
                 (b'NEED', L.encode_strings(['memory.shared'])), (b'AUDP', L.encode_part(part)),
                 (b'GUIP', L.encode_part(gui), *([guip_word] if guip_word is not None else []))]
@@ -214,7 +216,7 @@ class GuiPart(unittest.TestCase):
         self.assertEqual(fields['flags'], L.HAS_GUI_PART)
         sections = {t: (d, w) for t, d, w in fields['sections']}
         self.assertEqual(sections[b'GUIP'], (L.encode_part(gui_part()), 0x100))  # 1.0, not critical
-        self.assertEqual(sections[b'DESC'][1], L.CRITICAL | 0x103)  # DESC 1.3: the track control and Shift row records
+        self.assertEqual(sections[b'DESC'][1], L.CRITICAL | 0x104)  # DESC 1.4: the voice record
         display = L.decode_desc(sections[b'DESC'][0])['display']
         self.assertEqual({k: display[k] for k in L.DISPLAY_LIMITS}, {k: DISPLAY[k] for k in L.DISPLAY_LIMITS})
         self.assertEqual((display['stem'], display['asset'], display['frame_bytes']), ('sift', 'sift.svg', 20 + 56 + 36 + 32))
@@ -247,7 +249,7 @@ class GuiPart(unittest.TestCase):
         # The GUI role reads the header, the table and the file up to its last section; the
         # packer writes GUIP before AUDP, so the audio part and CONT stay unread (https://github.com/trappar/xy-forever/issues/69).
         m = machine(resources={'outputPeakQ31': 5, 'display': DISPLAY})
-        order = [t for t, *_ in L.unpack(L.pack_machine(m, synthetic_part(), gui_part()))['sections']]
+        order = [t for t, *_ in L.unpack(L.pack_machine(m, synthetic_part(), gui_part(), voice=VOICE))['sections']]
         self.assertLess(order.index(b'GUIP'), order.index(b'AUDP'))
         data = L.with_content(L.pack('sift', [s for s in L.unpack(gui_file())['sections'] if s[0] != b'AUDP'] +
                                      [s for s in L.unpack(gui_file())['sections'] if s[0] == b'AUDP'],
@@ -298,7 +300,7 @@ class GuiPart(unittest.TestCase):
         # The old reader's DESC checks (1.1, a 32-byte head) still pass on a 1.2 descriptor.
         desc = dict((t, d) for t, d, _w in L.unpack(data)['sections'])[b'DESC']
         self.assertTrue(L.desc_valid(desc))
-        self.assertEqual(L.DESC_HEAD.unpack_from(desc)[5], 56)
+        self.assertEqual(L.DESC_HEAD.unpack_from(desc)[5], 64)
 
 
 class Index(unittest.TestCase):
@@ -359,7 +361,7 @@ class Glue(unittest.TestCase):
         self.assertEqual(native.with_loadable(machines, []), machines)
         self.assertEqual(native.loadable_files(tempfile.gettempdir(), machines, {}, {}), {})
         self.assertFalse(any(L.is_body(m, 'voice') for m in machines))
-        from tooling.adapters import generate_voice
+        from tooling.adapters import generate_loaded_voice, generate_voice
         definition = {'id': 'sift', 'parameters': [{'label': 'A'}],
                       'resources': {'voiceBytes': 8, 'voiceAlignment': 4, 'voiceCapacity': 2, 'sharedBytes': 0,
                                     'outputPeakQ31': 1}}
@@ -367,9 +369,13 @@ class Glue(unittest.TestCase):
                                 definition=definition)
         with tempfile.TemporaryDirectory() as folder:
             text = generate_voice(folder, plain).read_text()
-            self.assertIn('static Slot voices[kVoices];\nstatic Shared shared;', text)
-            loaded = generate_voice(folder, SimpleNamespace(**{**vars(plain), 'loadable': 1})).read_text()
-            self.assertIn('voices[kVoices] __attribute__((section(".bss.~oxl_voices")));', loaded)
+            self.assertIn('static opxy::platform::pool::Pool<SdkVoices> sdk_pool;', text)
+            self.assertIn('static Shared shared;', text)
+            # A loaded synth's voice unit is its callback table only (ABI 2.0): the base holds the pool.
+            loaded = generate_loaded_voice(folder, SimpleNamespace(**{**vars(plain), 'loadable': 1})).read_text()
+            self.assertIn('const void* const sift_audio[5] = {', loaded)
+            for text in ('Pool<', 'Shared shared;', 'vtable'):
+                self.assertNotIn(text, loaded)
 
     def test_stock_edits_for_loading(self):
         # Every machine loads at start (trappar/open-xy#23): the loadable service edits stock only
@@ -452,7 +458,7 @@ class Glue(unittest.TestCase):
         self.assertIn('const char kForceDisagree[] = "";', text)
         self.assertIn('const char kForceDisagree[] = "sift";', forced)
         register = body('void register_slot(u32 k) {')
-        self.assertNotIn('s.factory =', register)  # prepared, not activated
+        self.assertNotIn('s.active =', register)  # prepared, not activated
         self.assertIn('prepared = true;', body('void load_all() {'))
         gui_load = body('void gui_load_all() {')
         self.assertLess(gui_load.index('gui_slot(k);'), gui_load.index('send_results();'))
@@ -461,7 +467,7 @@ class Glue(unittest.TestCase):
         verdict = body('u32 verdict(u32 k, u32 count) {')
         self.assertIn('!g[0] && g[1] == (s.engine & 255) && g[2] == (s.page & 255) && get32(g + 3) == s.crc', verdict)
         decide = body('void decide(bool timed_out) {')
-        self.assertIn('s.factory = reinterpret_cast<Factory>', decide)
+        self.assertIn('s.active = s.machine;', decide)
         self.assertIn('give_back(s);  // logs each block (emit): before this slot\'s line\n            s.reason = v;', decide)
         # The audio role decides in bg_worker, never in the receiver or the audio task.
         tick = body('void sdk_loader_tick() {')
@@ -524,8 +530,14 @@ class Glue(unittest.TestCase):
         self.assertEqual([p['steps'] for p in d['parameters']], [0, 0, 0, 0, 3, 0])
         self.assertEqual([p['flags'] for p in d['parameters']], [1, 1, 1, 1, L.ENUM, L.ABSENT])
         self.assertEqual(d['parameters'][4]['choices'], ['Saw', 'Square', 'Noise'])
-        self.assertTrue(L.desc_valid(L.encode_desc(definition)))
-        bad = bytearray(L.encode_desc(definition))
+        self.assertTrue(L.desc_valid(L.encode_desc(definition, voice=VOICE)))
+        self.assertEqual(L.decode_desc(L.encode_desc(definition, voice=VOICE))['voice'], VOICE)
+        # ABI 2.0: the base holds the voices, so a descriptor without a usable voice record is refused.
+        self.assertFalse(L.desc_valid(L.encode_desc(definition)))
+        for bad_voice in ((18, 4, 16, 2, 0, 4), (16, 3, 16, 2, 0, 4), (16, 4, 20, 2, 0, 4), (16, 4, 16, 0, 0, 4),
+                          (16, 4, 16, 2, 0, 8192)):
+            self.assertFalse(L.desc_valid(L.encode_desc(definition, voice=bad_voice)), bad_voice)
+        bad = bytearray(L.encode_desc(definition, voice=VOICE))
         struct.pack_into('<H', bad, L.DESC_HEAD.size + L.DESC_TAIL.size + L.DESC_MORE.size + 4 * L.PARAMETER.size + 22,
                          0)  # an enum with no choices
         self.assertFalse(L.desc_valid(bytes(bad)))

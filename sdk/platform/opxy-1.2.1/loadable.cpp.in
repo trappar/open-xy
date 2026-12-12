@@ -35,6 +35,7 @@
 #include "barrier.hpp"
 #include "benchmark.hpp"
 #include "l2_loader.hpp"
+#include "loaded_voices.hpp"
 
 using opxy::u32;
 using opxy::u8;
@@ -154,6 +155,7 @@ sdk_loader_tick_hook:
 )");
 
 namespace {
+namespace loaded = opxy::platform::loaded;
 typedef void* (*Factory)(u32);
 typedef const char* (*ParameterName)(u32);
 typedef void File;
@@ -187,7 +189,8 @@ struct Slot {
     char id[16], name[16];
     u32 engine, page, line, reason, registered, imports, fixups, off, bytes;  // bytes: the file's
     u32 crc;                       // the file's CRC-32
-    Factory factory;               // the audio part's entry 0 once activated, else null (silent)
+    loaded::Machine* machine;      // its voice pool and storage (loaded_voices.hpp), once its audio part is placed
+    loaded::Machine* active;       // the machine once activated, else null (silent)
     Part audio;                    // the audio part as placed (audio role; GUI role preloading)
     u32 taken, heap;               // the heap blocks it holds, and their bytes
     void* blocks[kTaken];
@@ -235,8 +238,7 @@ const void* const silent_vtable[11] = {
     reinterpret_cast<const void*>(opxy::platform::kVoiceDefaultMethod)
 };
 void* factory_of(u32 k, u32 index) {
-    const Factory f = slots[k].factory;
-    if (f) return f(index);
+    if (loaded::Machine* const m = slots[k].active) return loaded::factory(*m, index);
     Silent& o = silent[index & 255];
     o.vtable = silent_vtable;
     return &o;
@@ -433,7 +435,8 @@ void give_last(Slot& s) {
              " bytes=", s.block_bytes[s.taken]));
 }
 void give_back(Slot& s) {
-    s.factory = nullptr;
+    s.active = nullptr;
+    s.machine = nullptr;
     s.l2 = 0;
     while (s.taken) give_last(s);
 }
@@ -561,6 +564,7 @@ static_assert(sizeof(DisplayRecord) == 96, "DESC display record");
 u32 prefix_bytes;  // the last prefix read: the file's first part
 struct Placed {
     u32 at, end, entries[2], flag, imports, fixups, parameters;
+    loaded::Shape shape;  // DESC's voice record
     u8 lfo[8];
     char name[16], need[24], labels[8][16];
     // The GUI role: why it draws the generic page (loadable.py DISPLAY_REASONS, 0: the part),
@@ -798,6 +802,32 @@ u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o);
 // One file: read whole into a temporary heap block (its load overhead, given back before
 // the next file), its whole CRC checked, then placed from that copy (place_file). A refused
 // file gives back every block its slot took.
+// DESC's records (tooling/loadable.py DESC_MORE): the track control record (0) or the
+// Shift row record (1) (1.3), the voice record (2, 1.4) in a descriptor of `bytes`, or null.
+const u32 kControlBytes = 44, kShiftBytes = 148, kVoiceBytes = 24;
+const unsigned char* desc_record(const unsigned char* d, u32 bytes, u32 which, u32 size);
+bool voice_shape(const unsigned char* d, u32 bytes, loaded::Shape& shape) {
+    const unsigned char* r = desc_record(d, bytes, 2, kVoiceBytes);
+    if (!r) return false;
+    shape = {get32(r), get32(r + 4), get32(r + 8), get32(r + 12), get32(r + 16), get32(r + 20)};
+    return loaded::valid(shape);
+}
+// The slot's voice pool, its voices and shared state in one block of its own
+// (loaded_voices.hpp), around the placed part's callback table (its entry 0); the Shift
+// row's choices and defaults from DESC's Shift record.
+static_assert(sizeof(loaded::Machine) == @MACHINE_BYTES@, "tooling/loadable.py MACHINE_BYTES");
+u32 build_machine(Slot& s, const unsigned char* d, u32 bytes, const Part& audio) {
+    loaded::Shape shape;
+    if (!voice_shape(d, bytes, shape)) return 12;
+    const u32 at = take(s, loaded::block_bytes(shape), loaded::block_align(shape));
+    if (!at) return 17;
+    const unsigned char* row = desc_record(d, bytes, 1, kShiftBytes);
+    s.machine = loaded::build(at_address(at), shape, reinterpret_cast<const loaded::Audio*>(at_address(audio.entries[0])),
+                              (get32(d + 8) & 1) != 0, row ? row + 1 : nullptr, row ? row + 9 : nullptr,
+                              reinterpret_cast<const void*>(opxy::platform::kVoiceDefaultMethod),
+                              reinterpret_cast<const u32*>(opxy::platform::kPitchIncrements));
+    return 0;
+}
 u32 place(Slot& s, File* file, Placed& o) {
     unsigned char head[64];
     if (file_read(head, 1, 64, file) != 64) return 2;
@@ -897,6 +927,8 @@ u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o) {
     for (u32 c = 0; c < choices; ++c)
         if (d[first + record * parameters + 16 * c + 15]) return 12;
     o.parameters = parameters;
+    // DESC 1.4's voice record (loaded_voices.hpp Shape): what the base's voice pool holds.
+    if (!voice_shape(d, bytes[1], o.shape)) return 12;
     // REQS: each role's blocks, in order.
     const unsigned char* reqs = section[2];
     // At most 4 a role: a GUI part that draws on its voice unit links its own voice array and shared state.
@@ -917,8 +949,9 @@ u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o) {
     // for the benchmark).
     if (audio_role || kPreload) {
         if (const u32 reason = place_part(section[kAudp], bytes[kAudp], s, block_bytes[0], block_align[0], purposes[0],
-                                          blocks[0], stock_os, 2, o.audio))
+                                          blocks[0], stock_os, 1, o.audio))
             return reason;
+        if (const u32 reason = build_machine(s, d, bytes[1], o.audio)) return reason;
         o.imports = o.audio.imports;
         o.fixups = o.audio.fixups;
         s.l2_why = !kL2 ? 0 : section[kL2pl] ? l2_prepare(section[kL2pl], bytes[kL2pl], s, o.audio) : 2;
@@ -999,11 +1032,9 @@ void tables_start() {
     sdk_control_machine_count = control;
 }
 
-// DESC 1.3's records (tooling/loadable.py DESC_MORE): the track control record (0) or the
-// Shift row record (1) in a descriptor of `bytes`, or null.
-const u32 kControlBytes = 44, kShiftBytes = 148;
 const unsigned char* desc_record(const unsigned char* d, u32 bytes, u32 which, u32 size) {
-    const u32 head = get32(d + 20), at = head >= 56 ? get32(d + 40 + 8 * which) : 0, n = head >= 56 ? get32(d + 44 + 8 * which) : 0;
+    const bool there = get32(d + 20) >= 48 + 8 * which;
+    const u32 head = get32(d + 20), at = there ? get32(d + 40 + 8 * which) : 0, n = there ? get32(d + 44 + 8 * which) : 0;
     return at && n >= size && at % 4 == 0 && at >= head && at <= bytes && n <= bytes - at ? d + at : nullptr;
 }
 // Per slot: its Shift row and titles (SynthShift), and its track control callbacks (the GUI part's entries 3..6).
@@ -1286,7 +1317,7 @@ void decide(bool timed_out) {
         const u32 v = verdict(k, count);
         u32 added = 0;
         if (!v) {
-            s.factory = reinterpret_cast<Factory>(static_cast<Address>(s.audio.entries[0]));
+            s.active = s.machine;
             // Its blob after its factory: the loader copies it once a track selects the machine (l2_loader.cpp).
             if (s.l2) added = sdk_l2_add(reinterpret_cast<const ll::Blob*>(at_address(s.l2)));
             s.l2_added = added;
@@ -1807,7 +1838,7 @@ void follow_audio() {
         const bool active = !s.reason && !audio;
         u32 added = 0;
         if (active) {
-            if (kPreload) s.factory = reinterpret_cast<Factory>(static_cast<Address>(s.audio.entries[0]));
+            if (kPreload) s.active = s.machine;
             // Preloading, the benchmark's loads take its blob into L2 on this role too (l2_loader.cpp sdk_l2_add).
             if (kPreload && s.l2) added = sdk_l2_add(reinterpret_cast<const ll::Blob*>(at_address(s.l2)));
             if (kept[k]) show_part(k);
@@ -1865,7 +1896,7 @@ bool presets_noted;
 int benchmark_slot(u32 k, const char** id, u32* engine, void* (**factory)(u32)) {
     if (k >= slot_count) return 0;
     const Slot& s = slots[k];
-    if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !s.factory) return 2;
+    if (s.off || static_cast<int>(s.registered) < 1 || s.reason || !s.active) return 2;
     if (id) *id = s.id;
     if (engine) *engine = s.engine;
     if (factory) *factory = kFactories[k];
@@ -2002,7 +2033,7 @@ bool l2_watch() {
     bool changed = false;
     for (u32 k = 0; k < slot_count; ++k) {
         const Slot& s = slots[k];
-        if (!s.factory || s.l2_added != ll::kAdded) continue;
+        if (!s.active || s.l2_added != ll::kAdded) continue;
         const u32 where = sdk_l2_where(s.engine, 0) + 1;  // 0: not checked yet
         changed = changed || (where == l2_seen[k] && where != l2_logged[k]);
         l2_seen[k] = where;

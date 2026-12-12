@@ -1,8 +1,8 @@
 {
   "comment": "The runtime's export table (docs/loadable-standard.md, section 3): a part imports these by ordinal (the list index). Append only within a major; a new entry is a minor bump.",
   "abi": [
-    1,
-    1
+    2,
+    0
   ],
   "defined_by": {
     "comment": "The base symbol behind an export the runtime defines itself (loadable.cpp.in), so the base needs no compiler runtime archive, which only some hosts' pinned compilers carry.",

@@ -144,7 +144,7 @@ synth's:
 
 The heap is stock's, shared with sample analysis and heap voices: the 31 loadable catalog
 synths that build take about 1.9 MB on the audio role and 0.7 MB on the GUI role. A machine's
-audio cost is its image, bss and voice state (the compile report's `loadable` entry); the
+audio cost is its image, bss, and its pool, voices and shared state (the compile report's `loadable` entry); the
 largest, `troupe`, takes 0.98 MB.
 
 `--loadable-preload` (a development build, for [profiling](profiling.md#loaded-machines))
@@ -204,17 +204,17 @@ their numbers held and take a slot as well. `tooling/loadable.py` `parse_index` 
 ## The file
 
 Standard version 3 as [the standard](loadable-standard.md#2-the-file) describes, magic
-`XYMD`, ABI 1.1. Written: `IDNT`, `DESC` 1.3 (below), `REQS` (audio: voice array, shared state when present; GUI:
-the GUI part's own blocks, then the display state; at most 4 a role), `NEED` (`memory.voices`, `memory.shared`,
-`service.<name>` per base service the machine uses), `AUDP` (entries `factory`,
-`parameter_name`), `L2PL` 1.0, not critical (below), `GUIP` 1.0, not critical (the display unit `display_binding.cpp`; entries
+`XYMD`, ABI 2.0. Written: `IDNT`, `DESC` 1.4 (below), `REQS` (audio: none; GUI:
+the GUI part's own blocks, then the display state; at most 4 a role), `NEED` (`service.<name>` per base service
+the machine uses), `AUDP` (one entry, `audio`: its callback table, below), `L2PL` 1.0, not critical (below), `GUIP` 1.0, not critical (the display unit `display_binding.cpp`; entries
 `display_reset`, `display_render`, `display_validate`; with track control its `control_binding.cpp` and entries
 `control_reset`, `control`, then `control_save`, `control_load` when it keeps data with projects; header flag bit 0),
 `META`, `CONT`. The GUI part also takes the machine's own objects its display or control draws on, until none is
 needed (`gui_objects`): weave's display runs its engine, butterfly's reads tables in its voice unit. The GUI role
 then has its own copy, as it has of a built-in machine.
 
-ABI 1.1 adds three exports: `___muldi3`, which the runtime defines itself (`sdk_muldi3`; `defined_by` in
+ABI 2.0 moves the synth voice adapter into the base ([voices](#voices)): the audio part holds the
+machine's engine and a table of five callbacks, nothing of the adapter. ABI 1.1 added three exports: `___muldi3`, which the runtime defines itself (`sdk_muldi3`; `defined_by` in
 `sdk/abi/exports.json`), since only the Windows compiler pin carries libgcc; `_sdk_control_display` (track
 control's words to the display); and `_opxy_synth_shift` (a Shift row's values to the display). An export whose
 service a base does not link (`services` in `exports.json`) is bound to `kit_absent` (0); a file using it needs
@@ -222,9 +222,30 @@ the service, so that base refuses it before it runs.
 `loadable.without_gui` writes the same file without `GUIP` (for a test, or what an older
 runtime sees). The part is linked twice, 0x12340 apart, keeping relocations (`ld -q`); every
 relocation in the image becomes a fix-up by base, and any other changed byte refuses the
-build; `place` (the reference loader) must reproduce the link at the area's start. The
-voice adapter puts `voices` and `shared` in `.bss.~oxl_voices` and `.bss.~oxl_shared`
-for loadable machines only, so default builds are unchanged.
+build; `place` (the reference loader) must reproduce the link at the area's start.
+
+### Voices
+
+A loaded synth's voices are the base's, the same pool every built-in synth's adapter inlines
+(`sdk/platform/opxy-1.2.1/voice_pool.hpp`): the 256 handles stock calls, the method table, the
+pool (sweep, steal, the one-block fade of a taken note), voice zeroing, the Shift row's words
+(`synth_shift.hpp` `play`) and stock's pitch increments, around the file's engine
+(`loaded_voices.hpp`). So a fix to that glue reaches every loaded synth with a new base, its
+file unchanged (`tests/test_loaded_voices.py` links one build of a synth's voice unit with two
+bases that differ in a stand-in, and builds its file against both, byte for byte the same).
+
+The audio part's one entry, `audio`, is a table of five callbacks with frozen C signatures
+(`loaded_voice.cpp.in`, generated per synth): `initialize`, `start`, `destroy` (each
+`(voice, shared, owner)`), `render(voice, shared, owner, output, controls, increments)` and
+`release` (null without `releaseCallback`). `controls` are the eight parameter words, then a
+Shift row's eight. The base reads the table at each call, so the on-chip loader re-points its
+render word at the copy in L2 as it did a method table's (`tooling/l2_hot.py` `LOADED_VTABLE`).
+`DESC` 1.4's voice record says what the base holds: the voice's bytes, alignment and zeroed
+prefix (`zeroed_bytes`, [API](api.md)), the voice capacity, the shared state's bytes and
+alignment (the packer reads the zeroed prefix and shared alignment from the compiled part,
+`loadable.voice_record`). The audio role takes one heap block per synth for its pool, voices
+and shared state, all zeroed (`loaded::block_bytes`: about 3.5 KB plus the voices, at most 28,
+and the shared state); a record it cannot hold refuses the file (12).
 
 `L2PL` 1.0: the audio part's L2 blob (`tooling/loadable.py` `encode_l2pl`, `decode_l2pl`), six
 words (blob bytes, then the counts of segments, entries, patches, table addresses and veneer
@@ -255,8 +276,13 @@ notes), the eight controls' defaults on an aux track. The GUI role adds the slot
 track control table from it and the part's control entries (`add_control`), as
 `adapters.track_control_row` writes a built-in one's; without the GUI part it does not control.
 Shift row (`SHIFT`, 148 bytes): count, each control's choices and default field, then eight
-16-byte titles; the GUI role points the slot's synth control row at it (`SynthShift`). Only
-the GUI role reads them (`desc_record`).
+16-byte titles; the GUI role points the slot's synth control row at it (`SynthShift`), and the
+audio role's voice pool plays it ([voices](#voices)).
+
+`DESC` 1.4 adds two more (head bytes 64): the voice record's offset and bytes (`VOICE`, 24
+bytes: voice bytes, voice alignment, zeroed prefix, capacity, shared bytes, shared
+alignment). Both roles check it (`loaded_voices.hpp` `valid`, `loadable.voice_valid`): every
+ABI 2.0 file has one.
 
 Loader reasons: 1 no file, 2 bad header, 3 bad length, 4 CRC mismatch, 5 standard
 version, 6 ABI major, 7 ABI minor newer, 8 other device, 9 other stock OS, 10 kind,
