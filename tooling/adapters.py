@@ -142,7 +142,10 @@ def generate_voice(directory, m, sweep=False, idle=False, memory=STANDARD):
     values = dict(voice_values(m.definition), SWEEP_DECLARATIONS=declarations, SWEEP_CONTROLS=controls,
                   SHIFT_ROW=shift_row,
                   PREFIX=m.prefix, NAME=m.native_name, LABELS=stock_labels(m),
-                  CAPACITY=m.definition['resources']['voiceCapacity'])
+                  CAPACITY=m.definition['resources']['voiceCapacity'],
+                  # A loadable synth's voices and shared state are request blocks (tooling/loadable.py).
+                  VOICES_SECTION=' __attribute__((section(".bss.~oxl_voices")))' if getattr(m, 'loadable', False) else '',
+                  SHARED_SECTION=' __attribute__((section(".bss.~oxl_shared")))' if getattr(m, 'loadable', False) else '')
     values.pop('PEAK')
     values.pop('RELEASE_CALLBACK')
     # Where a synth's voices live: module memory, or a heap arena for a large pool (voice_heap.py).

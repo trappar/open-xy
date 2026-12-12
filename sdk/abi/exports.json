@@ -1,0 +1,5 @@
+{
+  "comment": "The runtime's export table (docs/loadable-standard.md, section 3): a part imports these by ordinal (the list index). Append only within a major; a new entry is a minor bump.",
+  "abi": [1, 0],
+  "exports": ["___udivsi3", "___umodsi3", "___divsi3", "___modsi3", "_memset", "_memcpy", "sdk_voice_ticks"]
+}

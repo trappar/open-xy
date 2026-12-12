@@ -11,7 +11,7 @@ export const selectArtwork = Graphics.selectArtwork;
 // The init preset's authored settings, shared with tooling.adapters.default_preset
 // (write_builder inlines this same file's content for the offline export).
 import DEFAULT_PRESET_TEMPLATE from '../tooling/default_preset.json' with { type: 'json' };
-export const PROFILE_SHA256 = '7a64ca3757476a6f7586f9c334b793552bb092f60bcb90d3996f3013d979884a';
+export const PROFILE_SHA256 = 'f21874803fc47f211eac7cf2a7cc48f140a73c545a4616d611942cb0a4a310a8';
 export function requireThat(ok, message) { if (!ok) throw new Error(message); }
 const check = requireThat;
 const utf8 = new TextEncoder();
@@ -1255,7 +1255,8 @@ export function l2Finalize(plan, proven, link, capacity, tableCap = L2.tableCap)
     const at = link.section(obj, name);
     return at ? [at[0] + value, size, obj, label] : null;
   });
-  const over = new Set(tables.flatMap((t, k) => t && t[1] > tableCap ? [k] : []));
+  // Over the cap, or at an odd address or of an odd size (the loader copies halfwords): kept in DDR.
+  const over = new Set(tables.flatMap((t, k) => t && (t[1] > tableCap || t[0] % 2 || t[1] % 2) ? [k] : []));
   const tableOf = target => { const k = tables.findIndex(t => t && target !== null && t[0] <= target && target < t[0] + t[1]); return k < 0 ? null : k; };
   const own = new Set(plan.code.map(([o, n]) => o + '\u0000' + n));
   const refs = tables.map(() => []), kept = new Set(), patches = [], veneers = new Set();
