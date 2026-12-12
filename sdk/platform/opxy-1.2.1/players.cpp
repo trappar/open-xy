@@ -225,10 +225,18 @@ namespace {
 // A held type (feasibility, open-xy#36): a loadable player an index line names whose file did not load. Stock
 // never meets a type with no object (its pages and controller read the track's object), so the track gets a
 // stand-in: a stock Maestro object that answers the held type, so the project keeps it and its saved parameters,
-// and that takes no note, so the instrument plays each note as it comes. Its type is the first word of State.
+// and that plays each note as it comes (a one-tone chord: stock sends a held track's note-off to the player, never
+// to the instrument, so a note the player let through would never end). Its type is the first word of State.
+// The factory gives the Maestro the project's bytes for the track as its recorded chord: dropped (no record held).
 u32 held_type(void* object) { return *static_cast<const u32*>(player_state(object)); }
 u32 held_routing(void*) { return 0; }
-u32 held_press(void*, u32, u32, u32, u32) { return 0; }
+u32 held_press(void* object, u32 note, u32, u32, u32 velocity) {
+    opxy::player::Plan plan;
+    plan.count = 1;
+    plan.tones[0] = {static_cast<opxy::u8>(note), static_cast<opxy::u8>(velocity), 0};
+    play_plan(object, note, plan);
+    return 1;
+}
 const void* const held_vtable[16] = {
     reinterpret_cast<const void*>(0x8d57d7b4), reinterpret_cast<const void*>(0x8d57d834),
     reinterpret_cast<const void*>(&held_type), reinterpret_cast<const void*>(&held_routing),
@@ -252,6 +260,7 @@ void* sdk_player_build(u32 track, u32 type, u32 flag) {
         if (object) {
             __builtin_memset(player_state(object), 0, opxy::player::state_bytes);
             *static_cast<u32*>(player_state(object)) = type;
+            *reinterpret_cast<volatile u32*>(bytes(object) + kHeld) = 0;
             *static_cast<const void* const**>(object) = held_vtable;
         }
         return object;
