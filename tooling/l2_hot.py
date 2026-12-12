@@ -71,7 +71,7 @@ ENDS = ('rts', 'rti', 'jump', 'jump.l', 'jump.s', 'jump.x', 'raise')
 
 
 
-# A loaded synth's audio part holds no method table (ABI 2.0): the base's voice pool calls
+# A loaded synth's audio part holds no method table (interface 0.1): the base's voice pool calls
 # its callback table (loaded_voice.cpp.in), whose render word (+12) stock's every block reaches.
 LOADED_VTABLE = ('{}_audio', (12,))
 

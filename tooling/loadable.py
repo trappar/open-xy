@@ -81,7 +81,7 @@ DESC_TAIL = struct.Struct('<2I')
 # row record's (0, 0: none); DESC 1.4 two more, the voice record's.
 DESC_MORE = struct.Struct('<6I')
 # The voice record (DESC 1.4, loaded_voices.hpp Shape): what the base's voice pool holds
-# for the synth's engine (ABI 2.0): the voice's bytes, alignment and zeroed prefix, the
+# for the synth's engine (interface 0.1): the voice's bytes, alignment and zeroed prefix, the
 # voice capacity, the shared state's bytes and alignment.
 VOICE = struct.Struct('<6I')
 # The base's own bytes per loaded synth (loaded_voices.hpp Machine: its method table and voice
@@ -128,7 +128,7 @@ ROLE_AUDIO, ROLE_GUI = 1, 2
 VOICES, SHARED, DISPLAY_STATE = 1, 2, 3  # request purposes
 HAS_GUI_PART = 1  # header flag
 REQUEST_SECTIONS = (('.oxl_voices', VOICES), ('.oxl_shared', SHARED))
-# The audio part's entry table (ABI 2.0): its callback table (loaded_voices.hpp Audio:
+# The audio part's entry table (interface 0.1): its callback table (loaded_voices.hpp Audio:
 # initialize, start, destroy, render, release); the base holds the voice pool, method table
 # and storage.
 ENTRIES = ('audio',)
@@ -157,7 +157,7 @@ FOLDER = 'open-xy/machines'
 R_LOW, R_HIGH, R_CALL, R_JUMP, R_WORD = 6, 7, 10, 13, 18
 # Why a file was refused (the device logs the number; docs/loadable.md).
 REASONS = {1: 'no file', 2: 'bad header', 3: 'bad length', 4: 'CRC mismatch', 5: 'standard version',
-           6: 'ABI major', 7: 'ABI minor newer', 8: 'other device', 9: 'other stock OS', 10: 'kind not supported',
+           6: 'interface major differs', 7: 'interface minor differs', 8: 'other device', 9: 'other stock OS', 10: 'kind not supported',
            11: 'ID mismatch', 12: 'bad sections', 13: 'bad part', 14: 'bad fix-up', 15: 'call out of range',
            16: 'bad import', 17: 'no room', 18: 'number refused', 19: 'no free slot', 20: 'unknown critical section',
            21: 'missing capability', 22: 'turned off', 23: 'processors disagree'}
@@ -877,7 +877,7 @@ def checked(data, at, end, line_id, crc_checked=True, copy_room=True):
         raise Refused(5)
     if major != ABI_MAJOR:
         raise Refused(6)
-    if minor > ABI_MINOR:
+    if minor != ABI_MINOR:
         raise Refused(7)
     if device != DEVICE:
         raise Refused(8)

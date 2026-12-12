@@ -173,8 +173,9 @@ void file_close(File* file) { stock<int(File*)>(0x8fed00ae)(file); }
 u32 value(const char* symbol) { return static_cast<u32>(reinterpret_cast<Address>(symbol)); }
 unsigned char* at_address(u32 address) { return reinterpret_cast<unsigned char*>(static_cast<Address>(address)); }
 
-// The ABI this runtime offers (sdk/abi/exports.json): a file loads when its major is this
-// one and its minor no newer. Its imports name these routines by ordinal.
+// The interface version this runtime offers (sdk/abi/exports.json): a file loads only when
+// its version is exactly this one (no compatibility before 1.0). Its imports name these
+// routines by ordinal.
 const u32 kAbiMajor = @ABI_MAJOR@, kAbiMinor = @ABI_MINOR@, kStockOs = @STOCK_OS@;
 const void* const kExports[] = {@EXPORTS@};
 const u32 kExportCount = sizeof kExports / sizeof kExports[0];
@@ -856,7 +857,7 @@ u32 place_file(Slot& s, unsigned char* f, u32 size, Placed& o) {
     s.crc = crc;
     if (get16(f + 4) < kStandardMin || get16(f + 4) > kStandardMax) return 5;
     if (get16(f + 16) != kAbiMajor) return 6;
-    if (get16(f + 18) > kAbiMinor) return 7;
+    if (get16(f + 18) != kAbiMinor) return 7;
     if (!same(f + 20, "OPXY")) return 8;
     const u32 stock_os = get32(f + 24);
     if (stock_os && stock_os != kStockOs) return 9;

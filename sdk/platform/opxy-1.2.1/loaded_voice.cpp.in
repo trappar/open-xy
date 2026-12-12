@@ -1,4 +1,4 @@
-// A loaded synth's audio part (ABI 2.0): its engine's callbacks behind the five entries
+// A loaded synth's audio part (interface 0.1): its engine's callbacks behind the five entries
 // the base's voice pool calls (loaded_voices.hpp Audio), and nothing else of the voice
 // adapter: the base owns the pool, the method table, voice zeroing, the fade of a taken
 // note, the Shift row's words and the pitch increments, so a fix there reaches this file

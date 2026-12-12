@@ -194,8 +194,8 @@ def generate_voice(directory, m, sweep=False, idle=False, memory=STANDARD):
 
 
 def generate_loaded_voice(directory, m):
-    """A loaded synth's audio part's entries (ABI 2.0, loaded_voice.cpp.in): its engine's
-    callbacks behind the frozen C signatures the base's voice pool calls
+    """A loaded synth's audio part's entries (interface 0.1, loaded_voice.cpp.in): its engine's
+    callbacks behind the C signatures the base's voice pool calls
     (loaded_voices.hpp); the pool itself is the base's."""
     release = m.definition['resources'].get('releaseCallback', 0)
     values = dict(voice_values(m.definition), PREFIX=m.prefix,

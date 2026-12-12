@@ -1,4 +1,4 @@
-"""A loaded synth's voices (ABI 2.0): the base's voice pool (loaded_voices.hpp) around a machine
+"""A loaded synth's voices (interface 0.1): the base's voice pool (loaded_voices.hpp) around a machine
 file's callback table (loaded_voice.cpp.in). The pool is the one every built-in synth's adapter
 inlines (voice_pool.hpp), so the adapter's own trace runs through it unchanged; and a change to
 that glue in the base reaches a loaded synth whose file stays byte for byte the same."""

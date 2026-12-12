@@ -1332,7 +1332,7 @@ def audio_slots(m):
     """Machine `m`'s method table symbol and the offsets of its audio slots: the functions stock calls for it
     every block (render, an effect's process, a player's audio calls)."""
     if m.kind == 'synth' and loadable.loaded(m):
-        # A loaded synth's part has no method table (ABI 2.0): its callback table's render word
+        # A loaded synth's part has no method table (interface 0.1): its callback table's render word
         # (loaded_voice.cpp.in, tooling/l2_hot.py LOADED_VTABLE).
         return f'{m.prefix}_audio', l2_hot.LOADED_VTABLE[1]
     table, slot = {'effect': (f'_{m.prefix}_fx_vtable', 0x10),

@@ -1,6 +1,6 @@
-// A synth from a machine file (ABI 2.0): the base's voice pool (voice_pool.hpp, the one
+// A synth from a machine file (interface 0.1): the base's voice pool (voice_pool.hpp, the one
 // every built-in synth's adapter inlines) around the file's engine callbacks. The file
-// holds only its engine and a table of five small callbacks with frozen C signatures
+// holds only its engine and a table of five small callbacks with fixed C signatures
 // (Audio below; its part's one entry, tooling/loadable.py ENTRIES, loaded_voice.cpp.in),
 // which the base reads at each call, so the on-chip loader may re-point its render word
 // at a copy in L2 (tooling/l2_hot.py LOADED_VTABLE). The base owns everything between
@@ -16,7 +16,7 @@
 #include "synth_shift.hpp"
 
 namespace opxy { namespace platform { namespace loaded {
-// The audio part's callback table, in order (frozen): initialize, start, destroy, render, release.
+// The audio part's callback table, in order: initialize, start, destroy, render, release.
 // `voice` and `shared` are the base's storage of the engine's Voice and Shared; `controls`
 // the eight parameter words, then the Shift row's eight for a synth with one; `increments`
 // stock's 64 per-sample phase increments of the voice rendered.

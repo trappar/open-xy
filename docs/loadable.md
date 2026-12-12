@@ -204,7 +204,7 @@ their numbers held and take a slot as well. `tooling/loadable.py` `parse_index` 
 ## The file
 
 Standard version 3 as [the standard](loadable-standard.md#2-the-file) describes, magic
-`XYMD`, ABI 2.0. Written: `IDNT`, `DESC` 1.4 (below), `REQS` (audio: none; GUI:
+`XYMD`, interface 0.1. Written: `IDNT`, `DESC` 1.4 (below), `REQS` (audio: none; GUI:
 the GUI part's own blocks, then the display state; at most 4 a role), `NEED` (`service.<name>` per base service
 the machine uses), `AUDP` (one entry, `audio`: its callback table, below), `L2PL` 1.0, not critical (below), `GUIP` 1.0, not critical (the display unit `display_binding.cpp`; entries
 `display_reset`, `display_render`, `display_validate`; with track control its `control_binding.cpp` and entries
@@ -213,8 +213,13 @@ the machine uses), `AUDP` (one entry, `audio`: its callback table, below), `L2PL
 needed (`gui_objects`): weave's display runs its engine, butterfly's reads tables in its voice unit. The GUI role
 then has its own copy, as it has of a built-in machine.
 
-ABI 2.0 moves the synth voice adapter into the base ([voices](#voices)): the audio part holds the
-machine's engine and a table of five callbacks, nothing of the adapter. ABI 1.1 added three exports: `___muldi3`, which the runtime defines itself (`sdk_muldi3`; `defined_by` in
+The interface (the export table, the callbacks' signatures and the layouts the runtime passes) is
+versioned, with no compatibility promise until it is declared 1.0, once every mod kind has used it.
+Any change to it bumps the 0.x number, and a runtime loads only a file of exactly its own version
+(reasons 6 and 7); a fix in the base that leaves the interface alone keeps the number, so loaded
+mods take it up with no rebuild. Version 0.1 moves the synth voice adapter into the base
+([voices](#voices)): the audio part holds the machine's engine and a table of five callbacks,
+nothing of the adapter. The drafts before it were numbered 1.0 and 1.1; 1.1 added three exports: `___muldi3`, which the runtime defines itself (`sdk_muldi3`; `defined_by` in
 `sdk/abi/exports.json`), since only the Windows compiler pin carries libgcc; `_sdk_control_display` (track
 control's words to the display); and `_opxy_synth_shift` (a Shift row's values to the display). An export whose
 service a base does not link (`services` in `exports.json`) is bound to `kit_absent` (0); a file using it needs
@@ -234,7 +239,7 @@ pool (sweep, steal, the one-block fade of a taken note), voice zeroing, the Shif
 file unchanged (`tests/test_loaded_voices.py` links one build of a synth's voice unit with two
 bases that differ in a stand-in, and builds its file against both, byte for byte the same).
 
-The audio part's one entry, `audio`, is a table of five callbacks with frozen C signatures
+The audio part's one entry, `audio`, is a table of five callbacks with fixed C signatures
 (`loaded_voice.cpp.in`, generated per synth): `initialize`, `start`, `destroy` (each
 `(voice, shared, owner)`), `render(voice, shared, owner, output, controls, increments)` and
 `release` (null without `releaseCallback`). `controls` are the eight parameter words, then a
@@ -282,10 +287,10 @@ audio role's voice pool plays it ([voices](#voices)).
 `DESC` 1.4 adds two more (head bytes 64): the voice record's offset and bytes (`VOICE`, 24
 bytes: voice bytes, voice alignment, zeroed prefix, capacity, shared bytes, shared
 alignment). Both roles check it (`loaded_voices.hpp` `valid`, `loadable.voice_valid`): every
-ABI 2.0 file has one.
+interface 0.1 file has one.
 
 Loader reasons: 1 no file, 2 bad header, 3 bad length, 4 CRC mismatch, 5 standard
-version, 6 ABI major, 7 ABI minor newer, 8 other device, 9 other stock OS, 10 kind,
+version, 6 interface major differs, 7 interface minor differs, 8 other device, 9 other stock OS, 10 kind,
 11 ID mismatch, 12 bad sections, 13 bad part, 14 bad fix-up, 15 call out of range,
 16 bad import, 17 no room (the heap refused a block), 18 number refused (by the registrar), 19 no free slot,
 20 unknown critical section, 21 missing capability, 22 turned off (an `off` line, never read), 23 processors

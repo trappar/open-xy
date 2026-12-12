@@ -31,8 +31,8 @@
 //   void render(Slot&, u32 owner, i32* output, const i32* parameters, u32 voice)
 //   u32 outputs()              words a block's output holds (64 mono, 128 stereo)
 //   bool stereo()
-// The ABI freezes Handle (stock reads its first word as the method table) and the pool's
-// behaviour, not its layout: only the runtime and generated adapters see a Pool.
+// Stock fixes Handle (it reads its first word as the method table); the interface version
+// (sdk/abi/exports.json) covers the pool's behaviour, not its layout: only the runtime and generated adapters see a Pool.
 #pragma once
 #include <opxy/types.hpp>
 #include <opxy/audio.hpp>

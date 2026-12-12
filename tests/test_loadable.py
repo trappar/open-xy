@@ -129,6 +129,8 @@ class File(unittest.TestCase):
         }
         for reason, data in cases.items():
             self.assertEqual(refused(data), reason, L.REASONS[reason])
+        # Exact match only (no compatibility before 1.0): an older minor is refused too.
+        self.assertEqual(refused(synthetic_file(abi=(L.ABI_MAJOR, L.ABI_MINOR - 1))), 7)
         # The part, its blocks (0xa0 bytes) and a veneer's room for its one call out (10 bytes).
         self.assertEqual(refused(good, end=0x8d110000 + 0xaa), 0)
         self.assertEqual(refused(good, end=0x8d110000 + 0xa9), 17)  # the heap block would be too small
@@ -371,7 +373,7 @@ class Glue(unittest.TestCase):
             text = generate_voice(folder, plain).read_text()
             self.assertIn('static opxy::platform::pool::Pool<SdkVoices> sdk_pool;', text)
             self.assertIn('static Shared shared;', text)
-            # A loaded synth's voice unit is its callback table only (ABI 2.0): the base holds the pool.
+            # A loaded synth's voice unit is its callback table only (interface 0.1): the base holds the pool.
             loaded = generate_loaded_voice(folder, SimpleNamespace(**{**vars(plain), 'loadable': 1})).read_text()
             self.assertIn('const void* const sift_audio[5] = {', loaded)
             for text in ('Pool<', 'Shared shared;', 'vtable'):
@@ -532,7 +534,7 @@ class Glue(unittest.TestCase):
         self.assertEqual(d['parameters'][4]['choices'], ['Saw', 'Square', 'Noise'])
         self.assertTrue(L.desc_valid(L.encode_desc(definition, voice=VOICE)))
         self.assertEqual(L.decode_desc(L.encode_desc(definition, voice=VOICE))['voice'], VOICE)
-        # ABI 2.0: the base holds the voices, so a descriptor without a usable voice record is refused.
+        # Interface 0.1: the base holds the voices, so a descriptor without a usable voice record is refused.
         self.assertFalse(L.desc_valid(L.encode_desc(definition)))
         for bad_voice in ((18, 4, 16, 2, 0, 4), (16, 3, 16, 2, 0, 4), (16, 4, 20, 2, 0, 4), (16, 4, 16, 0, 0, 4),
                           (16, 4, 16, 2, 0, 8192)):
