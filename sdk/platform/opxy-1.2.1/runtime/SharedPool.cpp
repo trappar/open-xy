@@ -27,6 +27,8 @@ const u32 kStockMemcpy = 0x040201c4u;
 // Full-memory layout geometry (profiles/opxy-1.2.1-full-memory.json).
 // The unified pool starts at a 64 KiB boundary immediately above the linked Open-XY module
 // and runs to 0x8ffff000 (leaving the top 4 KiB page for stock GUI's fixed record).
+OPXY_STOCK_AT(kPoolEnd, 8ffff000);
+OPXY_STOCK_AT(kBootScreen, 8c000000);
 const u32 kPoolAlignMask = 0xffffu;
 const u32 kGuarantee = 21u << 20;    // 20 MiB stock main heap + 1 MiB C library floor
 const u32 kStartupEnd = 0x80040000u; // C-library allocations before main heap is ready
@@ -84,7 +86,7 @@ inline u32 chunkSize(void* p)
 inline u32 poolSize()
 {
     const Address base = reinterpret_cast<Address>(mainHeap().ms) & ~Address(kPoolAlignMask);
-    const Address end = OPXY_STOCK(8ffff000);
+    const Address end = reinterpret_cast<Address>(kPoolEnd.pointer());
     return base && base < end ? end - base : 0u;
 }
 inline bool isEarly(void* p)
@@ -153,7 +155,7 @@ inline void addHeap(void* p)
 /// @brief Copy the bootloader splash image into the moved framebuffer and clear conversion slots.
 u32 sdkPoolScreenStart(u32 r0)
 {
-    const volatile u32* from = reinterpret_cast<const volatile u32*>(Address(OPXY_STOCK(8c000000)));
+    const volatile u32* from = reinterpret_cast<const volatile u32*>(kBootScreen.pointer());
     volatile u32* to = reinterpret_cast<volatile u32*>(kScreenTo);
     for (u32 k = 0; k < kScreenBytes / 4; ++k) {
         to[k] = from[k];
@@ -247,7 +249,11 @@ void sdkPoolSFree(void* ms, void* p)
 /// @brief Report sample-only memory usage to the OP-XY memory meter.
 Info sdkPoolSInfo(void*)
 {
-    Info info{};
+    // The explicit loop keeps the Blackfin compiler from emitting a larger clear.
+    Info info; // NOLINT(cppcoreguidelines-pro-type-member-init)
+    for (u32 k = 0; k != 10; ++k) {
+        info.fields[k] = 0;
+    }
     info.fields[7] = sdk_pool_state.sampleUsed;
     return info;
 }
