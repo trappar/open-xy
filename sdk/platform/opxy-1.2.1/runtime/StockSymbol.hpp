@@ -20,12 +20,12 @@ using Address = __UINTPTR_TYPE__;
 // a converted address passes through an empty asm: code may not assume that a store through one
 // leaves a load through the other unchanged. Each symbol is aligned as its address is, up to 4
 // bytes. A host build holds the number.
-namespace stock_symbol {  // Own namespace keeps argument-dependent lookup out of opxy::platform.
+namespace stock_symbol { // Own namespace keeps argument-dependent lookup out of opxy::platform.
 
 /// @brief Link-time stock SDRAM address wrapper.
 #if defined(__bfin__)
 struct StockAddress {
-    unsigned char* symbol;  /**< Linker-defined symbol for this stock SDRAM address. */
+    unsigned char* symbol; /**< Linker-defined symbol for this stock SDRAM address. */
 
     /// @brief Convert to a numeric address through an empty asm barrier so separate symbols may
     ///     alias overlapping stock objects.
@@ -46,7 +46,7 @@ struct StockAddress {
 };
 #else
 struct StockAddress {
-    Address address;  /**< Numeric stock SDRAM address in host builds. */
+    Address address; /**< Numeric stock SDRAM address in host builds. */
 
     /// @brief Implicit conversion to the numeric stock SDRAM address.
     /// @return Numeric SDRAM address.
@@ -64,7 +64,7 @@ struct StockAddress {
 };
 #endif
 
-}  // namespace stock_symbol
+} // namespace stock_symbol
 
 using stock_symbol::StockAddress;
 
@@ -77,16 +77,16 @@ constexpr unsigned stockAlignment(unsigned address)
     return (address & 1u) != 0u ? 1u : (address & 2u) != 0u ? 2u : 4u;
 }
 
-#define OPXY_STOCK_SYMBOL(hex)                                            \
-    extern unsigned char opxy_stock_##hex[] __asm__("stock_" #hex)        \
+#define OPXY_STOCK_SYMBOL(hex)                                                                     \
+    extern unsigned char opxy_stock_##hex[] __asm__("stock_" #hex)                                 \
         __attribute__((aligned(::opxy::platform::stockAlignment(0x##hex))))
-#define OPXY_STOCK(hex)                                                   \
-    __extension__({                                                       \
-        OPXY_STOCK_SYMBOL(hex);                                           \
-        ::opxy::platform::StockAddress{opxy_stock_##hex};                 \
+#define OPXY_STOCK(hex)                                                                            \
+    __extension__({                                                                                \
+        OPXY_STOCK_SYMBOL(hex);                                                                    \
+        ::opxy::platform::StockAddress{opxy_stock_##hex};                                          \
     })
-#define OPXY_STOCK_AT(name, hex)                                          \
-    OPXY_STOCK_SYMBOL(hex);                                               \
+#define OPXY_STOCK_AT(name, hex)                                                                   \
+    OPXY_STOCK_SYMBOL(hex);                                                                        \
     constexpr ::opxy::platform::StockAddress name = {opxy_stock_##hex}
 #else
 #define OPXY_STOCK(hex) ::opxy::platform::Address(0x##hex##u)
@@ -97,26 +97,23 @@ constexpr unsigned stockAlignment(unsigned address)
 ///
 /// On Blackfin, stock functions are called through a register (`longcall`), as with a number: a
 /// PC-relative call reaches only 16 MiB.
-template <class T>
-struct StockPointer {
-    using type = T*;  /**< Pointer to a stock object or function. */
+template <class T> struct StockPointer {
+    using type = T*; /**< Pointer to a stock object or function. */
 };
 
 #if defined(__bfin__)
 /// @brief Long-call function pointer specialization for stock functions.
-template <class R, class... A>
-struct StockPointer<R(A...)> {
-    typedef R (*type)(A...) __attribute__((longcall));  // NOLINT(modernize-use-using)
-    using function = type;                              /**< Function-only alias for overload resolution. */
+template <class R, class... A> struct StockPointer<R(A...)> {
+    typedef R (*type)(A...) __attribute__((longcall)); // NOLINT(modernize-use-using)
+    using function = type; /**< Function-only alias for overload resolution. */
 };
 
 /// @brief Long-call variadic function pointer specialization for stock functions.
-template <class R, class... A>
-struct StockPointer<R(A..., ...)> {
-    typedef R (*type)(A..., ...) __attribute__((longcall));  // NOLINT(modernize-use-using)
-    using function = type;                                   /**< Function-only alias for overload resolution. */
+template <class R, class... A> struct StockPointer<R(A..., ...)> {
+    typedef R (*type)(A..., ...) __attribute__((longcall)); // NOLINT(modernize-use-using)
+    using function = type; /**< Function-only alias for overload resolution. */
 };
 #endif
 
-}  // namespace platform
-}  // namespace opxy
+} // namespace platform
+} // namespace opxy
