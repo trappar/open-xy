@@ -43,7 +43,9 @@ const u32 kBootIdentity = 0x08010e52, /**< Stock address for boot identity in th
 // The global parameter message: the GUI's sender (u8 id, i32 value), and the
 // audio processor's setter that the receiver calls for it, which stores
 // any id's value at base + 0x54 + 4 * id unchecked.
+/// Stock sender for identity parameter updates.
 OPXY_STOCK_AT(kSend, 8d4dc84c);
+/// Audio-side setter for a received identity parameter.
 OPXY_STOCK_AT(kStockSet, 8d50eb8c);
 /// The clock: the time in microseconds, written as 64 bits through its argument.
 OPXY_STOCK_AT(kClock, 8d5be3a0);

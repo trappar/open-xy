@@ -13,6 +13,7 @@
 namespace opxy { namespace platform { namespace shift_row {
 /// The send track's word, and the audio side's copy of every track's words.
 const u32 kWord = 36;
+/// First track parameter word on the audio board.
 OPXY_STOCK_AT(kAudioWords, 84eab39c);
 const u32 kTrackBytes = 0xe8; /**< Storage occupied by one stock track. */
 /// Profile constant for controls in the active synth control bank.

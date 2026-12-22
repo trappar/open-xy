@@ -18,9 +18,13 @@ namespace {
 using extensions::CheckpointCommand;
 /// Select the checkpoint result policy for scene snapshots and single-step undo.
 using extensions::CheckpointResult;
+/// Pointer to the active project.
 OPXY_STOCK_AT(kProject, 840a0524);
+/// Project generation used to invalidate stale snapshots.
 OPXY_STOCK_AT(kGeneration, 840a0538);
+/// Controller whose track undo records must be cleared on restore.
 OPXY_STOCK_AT(kController, 860c6adc);
+/// Recorder flags checked before a checkpoint can be taken.
 OPXY_STOCK_AT(kRecorder, 860c072c);
 /// Stock address for sample manager in this firmware profile.
 OPXY_STOCK_AT(kSampleManager, 84048894);

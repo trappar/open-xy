@@ -39,7 +39,9 @@ const Address kHandleSlot = kHandleWord * 2;
 const u32 kHandleBit = 1u << (kHandleWord - 32);
 // Stock's step clipboard (copy step 8d5824e0, paste step 8d582218): one step's 42
 // values from 0x84ffd1ac, its mask at 0x84ffd200 (low word) and 0x84ffd204.
+/// The 42 values copied from a drum step.
 OPXY_STOCK_AT(kStepClipValues, 84ffd1ac);  // Stock address for step clip values.
+/// Two words marking the copied step locks.
 OPXY_STOCK_AT(kStepClipMask, 84ffd200);    // Stock address for step clip mask.
 /// The pattern clipboard (copy pattern 8d581a2c, copy for page duplication 8d5819cc, copy sound 8d581d48):
 ///     one whole pattern.
@@ -47,10 +49,12 @@ OPXY_STOCK_AT(kPatternClip, 84ffd208);
 // The recorder's snapshot of one pattern's steps (8d5adaf4, restored by 8d5adde4, the
 // take's undo): the recorder at 0x860c6adc, the snapshot at its +0x461c, rows from
 // +0x788 (0x54 a step) and masks from +0x3188.
+/// Recorder snapshot used to undo a take.
 OPXY_STOCK_AT(kSnapshot, 860cb0f8);  // 860c6adc + 0x461c
 const Address kSnapValues = 0x788, /**< Profile layout value for snap values in storage and recall of drum step locks. */
     kSnapMasks = 0x3188; /**< Profile layout value for snap masks in storage and recall of drum step locks. */
 // The GUI's live words, 58 a track (8d5acea8 writes them; the lock pass too).
+/// First live track word on the GUI board.
 OPXY_STOCK_AT(kLive, 86bd42fc);  // 86bd027c + 0x4080
 const u32 kLiveBytes = 0xe8; /**< Profile layout value for live bytes in storage and recall of drum step locks. */
 

@@ -64,6 +64,7 @@ const u32 kVoiceObject = 0x94;
 void* const* const kSendEffects = reinterpret_cast<void* const*>(0x11b01dc0);
 /// Profile constant for records in per-pad routing to the effect sends.
 OPXY_STOCK_AT(kTrackRecords, 84eab39c);
+/// First track record used to look up per-pad sends.
 const unsigned char* const kRecords = kTrackRecords.pointer();
 /// Byte stride between effect records.
 const u32 kRecordBytes = 0xe8, kFx2Knob = 0x5c, kDryMethod = 7;

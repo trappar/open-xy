@@ -13,7 +13,9 @@ extern "C" opxy::u32 stock_gui_role() __asm__("stock_gui_role");
 
 namespace opxy { namespace platform { namespace input_monitor {
 namespace {
+/// Pointer to the project being monitored.
 OPXY_STOCK_AT(kMonitorProject, 840a0524);
+/// Recorder flags used to select the monitored input.
 OPXY_STOCK_AT(kMonitorRecorder, 860c072c);
 const u32 kMonitorInputEnabled = 0x08023c48; /**< Stock address for monitor input enabled in this firmware profile. */
 /// Stock address for GUI parameters in this firmware profile.

@@ -89,7 +89,13 @@ constexpr unsigned stockAlignment(unsigned address)
     OPXY_STOCK_SYMBOL(hex);                                                                        \
     constexpr ::opxy::platform::StockAddress name = {opxy_stock_##hex}
 #else
+/// Resolve a stock SDRAM address in an expression.
+/// @param hex Eight hexadecimal digits without a prefix.
+/// @return The address assigned by the linker, or its numeric value on the host.
 #define OPXY_STOCK(hex) ::opxy::platform::Address(0x##hex##u)
+/// Declare a named stock address suitable for a static initializer.
+/// @param name Identifier for the address wrapper.
+/// @param hex Eight hexadecimal digits without a prefix.
 #define OPXY_STOCK_AT(name, hex) constexpr ::opxy::platform::StockAddress name = {0x##hex##u}
 #endif
 
