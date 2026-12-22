@@ -69,14 +69,18 @@ ll::State sdk_l2_state __asm__("sdk_l2_state");                       // for dia
 // Where the job is posted (stock's 8d4dd728: arg, priority byte, function, completion); a simulator may interpose.
 /// @return Linker-supplied address for residency of relocated machine code in L2.
 OPXY_STOCK_AT(kStockPost, 8d4dd728);
+/// @return Address of the job submission routine, replaceable by the simulator.
 u32 sdk_l2_post __asm__("sdk_l2_post") = reinterpret_cast<u32>(kStockPost.pointer());
 }
 
 namespace {
 // Stock: the processor's role byte (0 = the DSP board); the audio task's block flag (flipped 0 / 0x1000 before
 // every block by the task loop 8d4d247a); the return address of benchmark-one's call of the change function.
+/// Processor role byte, zero on the audio board.
 OPXY_STOCK_AT(kRole, 86c05ca4);
+/// Audio task flag that toggles at each block boundary.
 OPXY_STOCK_AT(kFlag, 84038a1c);
+/// Return address identifying an engine change made by the benchmark.
 OPXY_STOCK_AT(kBenchmarkCall, 8d57c87e);
 /// A wait for the block flag gives up after about 20 ms at 400 MHz (two blocks take about 2.7 ms).
 const u32 kWaitCycles = 8000000;
@@ -162,7 +166,9 @@ const u32 kVoiceCount = 27, /**< Hardware voice slots to check before reclaiming
     kTaken = 0x50, /**< Stock field indicating a voice slot in use. */
     kVoiceEngine = 0x114, /**< Offset of the engine number in a voice. */
     kVoiceEffect = 0x48; /**< Offset of the effect binding in a voice. */
+/// Requested effect number for each track.
 OPXY_STOCK_AT(kRequested, 84042700);
+/// Effect number currently installed on each track.
 OPXY_STOCK_AT(kCurrent, 8404cb38);
 const u32 kEngines = 0x11b01d48, /**< Stock address for engines in this firmware profile. */
     kTracks = 16; /**< Total track slots in the active profile. */

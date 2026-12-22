@@ -57,6 +57,7 @@ i32* const kFxBuses[2] = {stock_fx1_bus, stock_fx2_bus};
 /// The sample pool stock loads samples into (mutex, then the dlmalloc mspace).
 const u32 kSamplePool = 0x08039edc;
 // Stock's sample cache on this board: the manager (its lock at +4), the map and a node's fields.
+/// Stock sample cache manager, with its lock at offset 4.
 OPXY_STOCK_AT(kSampleManager, 84048894);
 const u32 kCacheMap = 0x08039f24; /**< Stock address for cache map in this firmware profile. */
 const u32 kNodeObject = 0x14, /**< Profile layout value for node object in sample library playback on the audio board. */

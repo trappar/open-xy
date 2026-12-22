@@ -73,6 +73,7 @@ OPXY_STOCK_AT(kSamplesChanged, 840a052d);
 /// The selected track's held notes, one byte a note (non-zero while held).
 OPXY_STOCK_AT(kNoteMap, 86bda258);
 // Stock's sample cache: the manager (its lock at +4), the map and a node's fields.
+/// Stock sample cache manager, with its lock at offset 4.
 OPXY_STOCK_AT(kSampleManager, 84048894);
 const u32 kCacheMap = 0x08039f24; /**< Stock address for cache map in this firmware profile. */
 const u32 kNodeObject = 0x14, /**< Profile layout value for node object in the sample library on the main board. */

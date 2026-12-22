@@ -192,7 +192,9 @@ inline bool drumline_processed(const DrumlinePage& page, const drumline::Choices
 // at most 27 voices; the index, or kDboxVoices for any other object.
 const u32 kDboxVoices = 27, /**< Profile constant for dbox voices in the optional second Drumline page. */
     kDboxObjectBytes = 0x230; /**< Profile layout value for dbox object bytes in the optional second Drumline page. */
+/// Base of the stock drum voice objects.
 OPXY_STOCK_AT(kDboxObjects, 84c50b9c);
+/// Stock drum voice method table.
 OPXY_STOCK_AT(kDboxMethods, 8404ce3c);
 /// @brief Resolve dbox index for the optional second Drumline page.
 /// @param object Borrowed object supplied by the current stock callback.
